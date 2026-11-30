@@ -627,3 +627,49 @@ def test_geometry_and_estop_do_not_query_the_twin():
 def test_twin_change_message_says_nothing_ran():
     text = _error_text(TwinChanged(('panda_mock',), ('panda_functionbay',)))
     assert '아무것도 실행하지 않았다' in text and 'read_state' in text
+
+
+# ----------------------------------------------------------------------
+# 진행 알림 — 트윈 progress → MCP notifications/progress
+# ----------------------------------------------------------------------
+
+def _reporter_calls(updates):
+    import asyncio
+
+    from robot_twin_client.client import ProgressUpdate
+    from robot_twin_client.mcp_server import progress_reporter
+
+    sent: list = []
+
+    async def _report(progress, total, message):
+        sent.append((progress, total, message))
+
+    async def _main():
+        listener = progress_reporter(_report, asyncio.get_running_loop())
+        for u in updates:
+            await asyncio.to_thread(listener, ProgressUpdate(*u))
+        await asyncio.sleep(0.05)
+
+    asyncio.run(_main())
+    return sent
+
+
+def test_progress_is_monotonic_across_operations():
+    """한 도구가 이동을 여러 번 해도 MCP 진행 값은 줄면 안 된다 — 연산마다 100 씩 누적한다."""
+    sent = _reporter_calls([
+        ('move_linear', '/s/1', 'EXECUTING', None, None),
+        ('move_linear', '/s/1', 'EXECUTING', 50, 'executing trajectory (1.0s / 2.0s)'),
+        ('move_linear', '/s/2', 'EXECUTING', 10, 'executing trajectory (0.2s / 2.0s)'),
+    ])
+    assert [p for p, _, _ in sent] == [0.0, 50.0, 110.0]
+    assert sent[0][2] == 'move_linear: executing'
+    assert sent[1][2] == 'move_linear: executing trajectory (1.0s / 2.0s)'
+    assert all(total is None for _, total, _ in sent)
+
+
+def test_non_increasing_progress_is_not_sent():
+    sent = _reporter_calls([
+        ('move_linear', '/s/1', 'EXECUTING', 40, 'a'),
+        ('move_linear', '/s/1', 'CANCELING', 40, None),
+    ])
+    assert len(sent) == 1

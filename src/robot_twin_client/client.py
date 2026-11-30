@@ -5,8 +5,10 @@
 
 from __future__ import annotations
 
-from typing import Any, Optional
+from typing import Any, Callable, Optional
 
+import contextvars
+import dataclasses
 import importlib.metadata
 import json
 import time
@@ -23,6 +25,38 @@ DEFAULT_TWIN_ID = 'rdfp01'
 # 트윈의 감사 로그가 요청마다 `User-Agent` 를 남긴다 (트윈 설계서 8.2). urllib 기본값
 # (`Python-urllib/3.x`)으로는 MCP 서버 · 스크립트 · 다른 클라이언트를 가를 수 없다.
 CLIENT_NAME = 'robot-twin-client'
+
+
+@dataclasses.dataclass(frozen=True)
+class ProgressUpdate:
+    """비동기 연산의 진행 상황 한 건 (트윈 설계서 6.6).
+
+    트윈은 이동 연산이 실행을 시작하면 세션 응답에 `progress`(계획한 궤적 길이 대비 경과, %)와
+    `message` 를 싣는다. 계획 중에는 둘 다 없다. **추정치다** — 추종 지연 · 시뮬레이터 정지는 반영하지
+    않고, 실행 중에는 99 를 넘지 않으며 정착 대기(`phase: SETTLING`)에서 100 이다.
+
+    Attributes:
+        operation: 연산 이름.
+        session_endpoint: 연산 세션 경로. 한 호출 안의 여러 연산을 가르는 데 쓴다.
+        phase: `EXECUTING` · `SETTLING` · `CANCELING`. 없으면 ``None``.
+        progress: 0~100. 트윈이 아직 근거가 없으면(계획 중) ``None``.
+        message: 트윈이 준 설명. 없으면 ``None``.
+    """
+
+    operation: str
+    session_endpoint: str
+    phase: Optional[str]
+    progress: Optional[int]
+    message: Optional[str]
+
+
+ProgressListener = Callable[[ProgressUpdate], None]
+
+# `run()` 에 `on_progress` 를 주지 않았을 때 쓰는 수신자. **문맥 변수라** 검증 헬퍼 · peg 절차처럼
+# `run()` 을 안쪽에서 부르는 경로도 호출부를 고치지 않고 따라온다 — MCP 서버가 도구 호출마다 건다.
+# `asyncio.to_thread` 는 문맥을 복사하므로 스레드로 내린 호출에도 닿는다.
+progress_listener: contextvars.ContextVar[Optional[ProgressListener]] = contextvars.ContextVar(
+    'robot_twin_progress_listener', default=None)
 
 
 def _client_version() -> str:
@@ -59,6 +93,14 @@ def _server_root(base_url: str) -> str:
             f'base_url must be the server root without a path, got {base_url!r} '
             '(path prefixes are unsupported: the twin returns absolute session endpoints)')
     return f'{parts.scheme}://{parts.netloc}'
+
+
+def _notify(listener: ProgressListener, update: ProgressUpdate) -> None:
+    """진행 알림을 보낸다. 알림은 부가 기능이라 수신자의 실패가 연산을 막지 않는다."""
+    try:
+        listener(update)
+    except Exception:                          # noqa: BLE001
+        pass
 
 
 class OperationFailed(Exception):
@@ -253,8 +295,15 @@ class RobotTwinClient:
 
     # ----- 연산 -----
     def run(self, operation: str, inputs: Optional[dict] = None, *,
-            poll_sec: float = 0.5, timeout_sec: float = 120.0) -> dict:
-        """연산을 실행하고 종료까지 기다린다. 동기·비동기를 모두 처리한다."""
+            poll_sec: float = 0.5, timeout_sec: float = 120.0,
+            on_progress: Optional[ProgressListener] = None) -> dict:
+        """연산을 실행하고 종료까지 기다린다. 동기·비동기를 모두 처리한다.
+
+        비동기 연산을 폴링하는 동안 `progress` · `message` · `phase` 가 바뀌면 `on_progress` 에
+        :class:`ProgressUpdate` 를 알린다. 주지 않으면 문맥 변수 :data:`progress_listener` 의 수신자를
+        쓴다. 수신자의 예외는 연산을 막지 않는다(무시한다).
+        """
+        listener = on_progress if on_progress is not None else progress_listener.get()
         status, body = self._request(f'/operations/{operation}', 'POST',
                                      {'inputs': inputs or {}})
         if status == 200:                      # 동기 연산 — 이미 끝났다
@@ -262,10 +311,16 @@ class RobotTwinClient:
 
         endpoint = body['session_endpoint']    # 202 — 폴링한다
         deadline = time.monotonic() + timeout_sec
+        last = None
         while True:
             state = self._send(self.base_url + endpoint)[1]
             if state['status'] != 'RUNNING':
                 return state
+            if listener is not None:
+                seen = (state.get('phase'), state.get('progress'), state.get('message'))
+                if seen != last:
+                    last = seen
+                    _notify(listener, ProgressUpdate(operation, endpoint, *seen))
             if time.monotonic() > deadline:
                 # **취소하지 않는다** — 기다리기를 그만둘 뿐 로봇은 계속 움직인다. 멈추려면
                 # 메시지의 endpoint 로 `cancel()` 한다. 트윈의 워치독은 따로 돈다.
@@ -296,5 +351,5 @@ class RobotTwinClient:
         return self._request('/estop', 'DELETE')[1]
 
 
-__all__ = ['DEFAULT_BASE_URL', 'DEFAULT_TWIN_ID', 'OperationFailed', 'RobotTwinClient', 'TwinError',
-           'WrongBackend', 'require_backend']
+__all__ = ['DEFAULT_BASE_URL', 'DEFAULT_TWIN_ID', 'OperationFailed', 'ProgressListener', 'ProgressUpdate',
+           'RobotTwinClient', 'TwinError', 'WrongBackend', 'progress_listener', 'require_backend']

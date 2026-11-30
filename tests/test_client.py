@@ -354,3 +354,58 @@ def test_accepts_input_reads_the_catalog_once(monkeypatch) -> None:
     assert twin.accepts_input('move_linear', 'frame') is False
     assert twin.accepts_input('move_to_joints', 'settle_timeout_sec') is False
     assert len(calls) == 2
+
+
+# ----- 진행 알림 — 세션의 progress · message (트윈 설계서 6.6) -------------------
+
+def _polling_twin() -> StubTwin:
+    return StubTwin([
+        (202, {'session_endpoint': '/api/v1/sessions/abc'}),
+        (200, {'status': 'RUNNING', 'phase': 'EXECUTING'}),                     # 계획 중
+        (200, {'status': 'RUNNING', 'phase': 'EXECUTING', 'progress': 40,
+               'message': 'executing trajectory (1.0s / 2.5s)'}),
+        (200, {'status': 'RUNNING', 'phase': 'EXECUTING', 'progress': 40,
+               'message': 'executing trajectory (1.0s / 2.5s)'}),             # 같다 — 알리지 않는다
+        (200, {'status': 'RUNNING', 'phase': 'SETTLING', 'progress': 100,
+               'message': 'trajectory executed; waiting for the arm to settle'}),
+        (200, {'status': 'COMPLETED', 'outputs': {}}),
+    ])
+
+
+def test_run_reports_progress_changes_only() -> None:
+    from robot_twin_client.client import ProgressUpdate
+
+    seen: list[ProgressUpdate] = []
+    result = _polling_twin().run('move_linear', {}, poll_sec=0.0, on_progress=seen.append)
+
+    assert result['status'] == 'COMPLETED'
+    assert [(u.phase, u.progress) for u in seen] == [
+        ('EXECUTING', None), ('EXECUTING', 40), ('SETTLING', 100)]
+    assert all(u.operation == 'move_linear' and u.session_endpoint == '/api/v1/sessions/abc'
+               for u in seen)
+
+
+def test_run_uses_the_context_listener_when_none_is_given() -> None:
+    """검증 헬퍼처럼 `run()` 을 안쪽에서 부르는 경로도 호출부를 고치지 않고 알림을 받는다."""
+    from robot_twin_client.client import progress_listener
+
+    seen: list = []
+    token = progress_listener.set(seen.append)
+    try:
+        _polling_twin().run('move_linear', {}, poll_sec=0.0)
+    finally:
+        progress_listener.reset(token)
+    assert len(seen) == 3
+
+
+def test_a_failing_listener_never_breaks_the_operation() -> None:
+    def _boom(update: Any) -> None:
+        raise RuntimeError('boom')
+
+    assert _polling_twin().run('move_linear', {}, poll_sec=0.0, on_progress=_boom)['status'] == 'COMPLETED'
+
+
+def test_synchronous_operations_report_nothing() -> None:
+    seen: list = []
+    StubTwin([(200, {'status': 'COMPLETED'})]).run('move_gripper_to_target', {}, on_progress=seen.append)
+    assert seen == []

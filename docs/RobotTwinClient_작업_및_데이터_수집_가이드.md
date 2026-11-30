@@ -321,7 +321,7 @@ uv run robot-twin-collect --repeat 20 --seed 100 --summary-json out.json
 
 ### 6.3 결과와 종료의 한계
 
-성공 회차는 `stack()`이 완료되고 `verify_stacked()['stacked']`도 참인 경우다. 에피소드 metadata에는 seed·scene·source·base·실제 배치(`placed`)·시퀀스 완료 여부와 가능한 판정·오류를 넣는다. 요약 JSON의 회차 결과에는 `index`, `seed`, `ok`와 가능한 `placed`, `check`, `error`가 들어간다.
+성공 회차는 `stack()`이 완료되고 `verify_stacked()['stacked']`도 참인 경우다. 에피소드 metadata에는 seed·scene·source·base·실제 배치(`placed`)·시퀀스 완료 여부와 가능한 판정·오류를 넣는다. 실패한 회차는 **`error` 에 멈춘 단계와 이유**를 적는다 — `stack_failure()` 가 돌려주는 `'집기: 하강 실패 (오차 7.6 mm)'` 꼴이거나, 시퀀스는 끝났지만 얹히지 않았으면 `'얹히지 않았다 (가로 어긋남 …, 높이차 …)'` 다. 이 값이 bag 의 `/session` 과 DB 에 남으므로 `rdfpctl bag episodes --result failure` 의 `reason` 열로 볼 수 있다. `stack()` · `pick()` · `place()` 는 bool 을 그대로 돌려주고, 이유가 필요하면 `stack_failure()` · `pick_failure()` · `place_failure()` 를 쓴다(성공이면 `None`). 요약 JSON의 회차 결과에는 `index`, `seed`, `ok`와 가능한 `placed`, `check`, `error`가 들어간다.
 
 | 상황 | 현재 처리 |
 |---|---|
@@ -334,7 +334,9 @@ uv run robot-twin-collect --repeat 20 --seed 100 --summary-json out.json
 
 `finally`는 종료 요청을 **시도**하는 것이며, 통신 장애·강제 종료까지 정리 성공을 보장하지 않는다. 다음 실행에서 상태를 확인해 남은 경계를 정리한다. 실패 회차 후 그리퍼 열기도 시도하지만 성공 여부를 보장하지 않는다.
 
-**회차 수, 기록된 에피소드 수, 성공 수는 같지 않을 수 있다.** 리셋·복귀·경계 요청이 실패한 회차는 에피소드가 없다. 각 회차 결과의 `episode`가 경계를 열고 닫는 데까지 성공했는지를 나타내며, CLI는 마지막에 `N 회 중 에피소드 M 건 기록, 작업 성공 K 건`과 에피소드를 남기지 못한 회차의 seed를 출력한다.
+**회차 수, 기록된 에피소드 수, 성공 수는 같지 않을 수 있다.** 리셋·복귀·경계 요청이 실패한 회차는 에피소드가 없다. 각 회차 결과의 `episode`가 경계를 열고 닫는 데까지 성공했는지를 나타내며, `-v`(`--verbose`)를 주면 CLI는 마지막에 `N 회 중 에피소드 M 건 기록, 작업 성공 K 건`과 에피소드를 남기지 못한 회차의 seed를 출력한다.
+
+**기본 출력은 에피소드 머리줄(`--- 에피소드 i/N  seed=…`)뿐이다.** 단계별 진행, 판정(가로 어긋남 · 높이차), 끝의 요약은 `-v` 를 줄 때만 나온다. 결과는 종료 코드와 `--summary-json` 으로 확인할 수 있다. 시작 전에 멈추는 오류(트윈 연결 실패, 백엔드 불일치, `session_state` 를 읽지 못함, 세션 연산 거절)는 `-v` 와 무관하게 stderr 로 나온다.
 
 | 결과 | 종료 코드 |
 |---|---|
@@ -353,7 +355,7 @@ uv run robot-twin-collect --repeat 20 --seed 100 --summary-json out.json
 | `robot-twin-pick` | `--scene`, `--seed`, `-x/-y/-z`, `--clearance`, `--angle`, `--home`, `--allow-empty-grasp` | 시퀀스 성공 0, 처리된 실패 1 |
 | `robot-twin-stack` | `--source`, `--base`, `--scene`, `--seed`, `--repeat`, `--no-reset`, `--gap`, `--clearance`, `--home`, `--any-backend`, `--allow-empty-grasp` | 작업 판정 성공 0, 실패 1, 반복 인자 오류 2 |
 | `robot-twin-peg` | 목적지 위치 인자, `--dry-run`, `--no-home` | 완료·dry-run 0, 처리된 실패 1 |
-| `robot-twin-collect` | `--source`, `--base`, `--scene`, `--seed`, `--repeat`, `--gap`, `--clearance`, `--home`, `--task-label`, `--summary-json` | 모든 회차가 에피소드를 남김 0, 에피소드 누락·처리된 실패 1, 반복 인자 오류 2, 처리된 사용자 중단 130 |
+| `robot-twin-collect` | `--source`, `--base`, `--scene`, `--seed`, `--repeat`, `--gap`, `--clearance`, `--home`, `--task-label`, `--summary-json`, `-v`/`--verbose` | 모든 회차가 에피소드를 남김 0, 에피소드 누락·처리된 실패 1, 반복 인자 오류 2, 처리된 사용자 중단 130 |
 
 파서의 잘못된 인자 입력은 일반적으로 코드 2로 종료한다. 처리되지 않은 예외는 traceback과 함께 종료될 수 있다. 각 명령의 옵션은 `uv run <명령> --help`로 확인한다. `python -m robot_twin_client`는 pick CLI로 연결되며, 명확한 진입점을 위해 콘솔 명령을 권장한다.
 

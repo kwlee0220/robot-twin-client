@@ -37,6 +37,7 @@ from typing import Any, Optional, Sequence
 import argparse
 import asyncio
 import json
+import threading
 import urllib.error
 
 import jsonschema
@@ -44,7 +45,8 @@ import mcp.types as types
 from mcp.server.lowlevel import Server
 from mcp.server.stdio import stdio_server
 
-from .client import DEFAULT_BASE_URL, DEFAULT_TWIN_ID, OperationFailed, RobotTwinClient, TwinError
+from .client import (DEFAULT_BASE_URL, DEFAULT_TWIN_ID, OperationFailed, ProgressUpdate, RobotTwinClient,
+                     TwinError, progress_listener)
 from .ops import failure_why, move_linear_verified, move_to_named_target_verified
 from .peg_in_hole import (
     PegInHoleError, move_peg, pick_peg, place_peg, tilt_deg, where_is_peg
@@ -55,6 +57,7 @@ from .panda_hand import to_arm_command
 # 호출하면 EXECUTION_ABORTED 로 실패하는 미구현 연산과, 짝을 잃기 쉬운 '여는' 연산.
 # `stop_session` / `stop_episode` 는 감추지 않는다 — 이전 실행이 남긴 세션을 에이전트가
 # 스스로 정리할 수 있어야 한다.
+# move_to_pose · move_gripper 는 지금 트윈이 내지 않지만, 그 둘을 선언만 해 두던 옛 트윈 설정에서도 감춘다.
 _HIDDEN = frozenset({'move_to_pose', 'move_gripper', 'start_session', 'start_episode'})
 
 # peg 도구는 고정물(구멍 · 트레이)의 위치 · 기하를 `fixtures` 상태 변수에서 읽는다. 그 변수가
@@ -797,6 +800,35 @@ _PROMPTS: dict[str, dict[str, Any]] = {
 }
 
 
+def progress_reporter(report: Any, loop: asyncio.AbstractEventLoop) -> Any:
+    """트윈 연산의 진행을 MCP 진행 알림(`notifications/progress`)으로 보내는 수신자를 만든다.
+
+    ``report`` 는 요청 문맥의 ``session.report_progress(progress, total, message)`` 다 — 호출자가
+    ``progressToken`` 을 주지 않았으면 아무것도 보내지 않는다. 수신자는 도구 스레드에서 불리므로
+    이벤트 루프로 넘겨 보내고 기다리지 않는다.
+
+    **값은 줄면 안 된다**(MCP 규약). 한 도구가 이동을 여러 번 하면(peg · pick) 연산마다 트윈의
+    `progress` 가 0 부터 다시 시작하므로, 새 연산 세션이 보일 때마다 100 씩 누적한다. 전체 연산 수를
+    미리 모르므로 ``total`` 은 주지 않는다.
+    """
+    lock = threading.Lock()
+    state = {'endpoint': None, 'base': -100.0, 'last': None}
+
+    def _listener(update: ProgressUpdate) -> None:
+        with lock:
+            if update.session_endpoint != state['endpoint']:
+                state['endpoint'] = update.session_endpoint
+                state['base'] += 100.0
+            value = state['base'] + float(update.progress or 0)
+            if state['last'] is not None and value <= state['last']:
+                return
+            state['last'] = value
+        detail = update.message or (update.phase or 'running').lower()
+        asyncio.run_coroutine_threadsafe(report(value, None, f'{update.operation}: {detail}'), loop)
+
+    return _listener
+
+
 def build_server(tools: TwinTools, name: str = 'robot-twin') -> Server:
     """도구 집합을 MCP 서버에 배선한다."""
     server: Server = Server(name)
@@ -805,7 +837,12 @@ def build_server(tools: TwinTools, name: str = 'robot-twin') -> Server:
         # 카탈로그 조회도 HTTP 다 — 이벤트 루프를 막지 않는다.
         return types.ListToolsResult(tools=await asyncio.to_thread(tools.list_tools))
 
-    async def _call(_ctx: Any, params: types.CallToolRequestParams) -> types.CallToolResult:
+    async def _call(ctx: Any, params: types.CallToolRequestParams) -> types.CallToolResult:
+        # 진행 알림 — 트윈 연산이 실행되는 동안 `progress` 를 호출자에게 흘린다. 문맥 변수로 걸어
+        # 두면 `asyncio.to_thread` 가 복사해 도구 스레드의 모든 `run()` 이 그것을 쓴다.
+        report = getattr(getattr(ctx, 'session', None), 'report_progress', None)
+        token = progress_listener.set(
+            progress_reporter(report, asyncio.get_running_loop()) if callable(report) else None)
         try:
             # **블로킹 IO 를 스레드로 내린다.** 팔 이동은 수십 초가 걸리므로 루프에서
             # 직접 돌리면 그동안 상태 조회조차 응답하지 못한다.
@@ -814,6 +851,8 @@ def build_server(tools: TwinTools, name: str = 'robot-twin') -> Server:
             return types.CallToolResult(
                 content=[types.TextContent(type='text', text=_error_text(exc))],
                 is_error=True)
+        finally:
+            progress_listener.reset(token)
         return types.CallToolResult(
             content=[types.TextContent(
                 type='text', text=json.dumps(result, ensure_ascii=False, indent=2))])
@@ -868,7 +907,7 @@ def main(argv: Optional[Sequence[str]] = None) -> int:
     return 0
 
 
-__all__: list[str] = ['TwinTools', 'build_server', 'main']
+__all__: list[str] = ['TwinTools', 'build_server', 'main', 'progress_reporter']
 
 
 if __name__ == '__main__':

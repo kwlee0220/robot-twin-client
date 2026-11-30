@@ -525,7 +525,7 @@ Claude Code 에서는 `/mcp` 에 보이면 된다. peg 작업은 `peg_in_hole` �
 | 분류 | 대상 | 이유 |
 |---|---|---|
 | **검증 래퍼로 교체** | `move_linear`, `move_to_named_target` | 트윈의 `COMPLETED` 는 도달을 보장하지 않는다. raw 를 노출하면 에이전트가 거짓 성공 위에 다음 동작을 쌓는다 |
-| **감춤** | `move_to_pose`, `move_gripper` | 미구현 — 호출하면 실패한다 |
+| **감춤** | `move_to_pose`, `move_gripper` | 트윈이 두지 않는 연산이다. 선언만 해 두던 옛 트윈 설정에서도 감춘다 |
 | **감춤** | `start_session`, `start_episode` | 여는 경로를 `begin_task` 하나로 좁혀 짝을 보장한다. 닫는 `stop_*` 은 복구 수단으로 남긴다 |
 | **추가** | 상태 읽기 · 기하 계산 · 작업 경계 | 카탈로그에 없는 것들 |
 
@@ -590,6 +590,8 @@ end_task   ─ stop_episode ─ stop_session      ← 한쪽이 실패해도 나
 접수 뒤 실패는 코드별 다음 행동(`why`, 정본은 `ops.FAILURE_HINTS`)이 붙는다 — 카탈로그에서
 자동 생성된 도구도 같다.
 
+**진행 알림** — 도구 호출에 `progressToken` 을 주면 트윈 연산이 실행되는 동안 MCP `notifications/progress` 로 진행을 보낸다(트윈 세션의 `progress` · `message`; 연산마다 100 씩 누적해 줄지 않는다). 파이썬에서 직접 받으려면 `run(on_progress=...)` 이나 문맥 변수 `progress_listener` 를 쓴다 — 상세는 [MCP 운영 가이드 §4.2](docs/로봇_트윈_MCP_서버_설계_및_운영_가이드.md#42-타임아웃--무엇이-무엇을-멈추나).
+
 > **팔 이동은 수십 초가 걸린다.** 블로킹 HTTP 호출을 스레드로 내리므로 이동 중에도
 > 상태 조회가 응답한다. 다만 MCP 클라이언트 쪽 타임아웃은 별개이니, 긴 연산이 잦으면
 > 클라이언트 타임아웃을 늘린다.
@@ -645,4 +647,4 @@ uv run --env-file .env pytest      # 또는 쉘에 export UV_ENV_FILE=.env
 - **중단 시 복구 책임이 클라이언트에 있다.** 중간에 실패하면 로봇이 어떤 자세로
   남는지 트윈은 모른다. 단계가 늘어나면 클라이언트 조합이 아니라 트윈의 복합
   연산(설명서 8.3)으로 옮기는 것이 맞다.
-- **`move_to_pose` 가 미구현**이라 접근 지점까지도 직선(`move_linear`)으로 간다.
+- **트윈에 자유 계획 연산(`move_to_pose`)이 없어** 접근 지점까지도 직선(`move_linear`)으로 간다.

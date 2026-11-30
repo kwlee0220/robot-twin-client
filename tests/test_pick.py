@@ -318,3 +318,38 @@ def test_aligned_orientation_stays_a_unit_quaternion() -> None:
     for deg in (0.0, 17.0, -44.0, 88.0):
         q = grasp_pose_of(_cube(deg))['orientation']
         assert sum(v * v for v in q.values()) == pytest.approx(1.0)
+
+
+# ----- 실패 이유 (2026-11-28) -------------------------------------------------
+#
+# 수집은 이 이유를 에피소드 metadata 의 `error` 로 남긴다 — bag · DB 에서 실패를 가려 보게.
+
+def test_pick_failure_names_the_step_and_the_error() -> None:
+    from robot_twin_client.pick_n_place import pick_failure
+
+    twin = FakeTwin(gripper_by_target={'open': OPENED}, pose_offset_m=0.05)
+    reason = pick_failure(twin, above_of(GRASP), GRASP)
+    assert reason.startswith('접근 실패')
+    assert 'mm' in reason
+
+
+def test_pick_failure_reports_an_empty_grasp() -> None:
+    from robot_twin_client.pick_n_place import pick_failure
+
+    twin = FakeTwin(gripper_by_target={'open': OPENED, 'grasp': EMPTY})
+    assert pick_failure(twin, above_of(GRASP), GRASP).startswith('아무것도 잡지 못했다')
+
+
+def test_pick_failure_is_none_on_success() -> None:
+    from robot_twin_client.pick_n_place import pick_failure
+
+    twin = FakeTwin(gripper_by_target={'open': OPENED, 'grasp': HELD})
+    assert pick_failure(twin, above_of(GRASP), GRASP) is None
+
+
+def test_motion_detail_formats_what_is_known() -> None:
+    from robot_twin_client.pick_n_place import motion_detail
+
+    assert motion_detail({'reached': False, 'error_m': 0.0076}) == ' (오차 7.6 mm)'
+    assert motion_detail({'reached': False, 'reason': 'SETTLE_TIMEOUT'}) == ' (SETTLE_TIMEOUT)'
+    assert motion_detail({'reached': False}) == ''

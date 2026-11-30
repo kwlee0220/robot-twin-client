@@ -11,8 +11,8 @@
 from __future__ import annotations
 
 from .client import (
-    DEFAULT_BASE_URL, DEFAULT_TWIN_ID, OperationFailed, RobotTwinClient, TwinError, WrongBackend,
-    require_backend
+    DEFAULT_BASE_URL, DEFAULT_TWIN_ID, OperationFailed, ProgressUpdate, RobotTwinClient, TwinError,
+    WrongBackend, progress_listener, require_backend
 )
 from .geometry import DOWN, above_of, center_of, grasp_pose_of, rotated_about_base_z
 from .ops import move_linear_verified, move_to_named_target_verified, set_gripper
@@ -26,7 +26,8 @@ from .collect import collect, collect_episode
 
 __version__ = '0.1.0'
 
-__all__ = ['DEFAULT_BASE_URL', 'DEFAULT_TWIN_ID', 'DOWN', 'OperationFailed', 'RobotTwinClient',
+__all__ = ['DEFAULT_BASE_URL', 'DEFAULT_TWIN_ID', 'DOWN', 'OperationFailed', 'ProgressUpdate',
+           'RobotTwinClient', 'progress_listener',
            'TCP_OFFSET_M', 'TwinError',
            'above_of', 'center_of', 'collect', 'collect_episode',
            'grasp_pose_of', 'half_height_of', 'held_offset',

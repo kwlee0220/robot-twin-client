@@ -161,3 +161,50 @@ def test_prompt_carries_no_magic_numbers():
 
     for number in ('0.028', '0.044', '44 mm', '-54', '0.5 mm', '0.017', '0.120'):
         assert number not in text, f'프롬프트에 수치 {number!r} 가 있다'
+
+
+class _ProgressTwin(FakeTwin):
+    """실제 클라이언트처럼 `run()` 이 폴링하며 문맥의 진행 수신자에 알리는 대역."""
+
+    def run(self, operation: str, inputs: Any = None) -> dict:
+        from robot_twin_client.client import ProgressUpdate, progress_listener
+
+        listener = progress_listener.get()
+        if listener is not None and operation == 'move_to_named_target':
+            for pct in (None, 30, 80):
+                listener(ProgressUpdate(operation, '/s/1', 'EXECUTING', pct,
+                                        None if pct is None else f'executing trajectory ({pct}%)'))
+        return super().run(operation, inputs)
+
+
+def test_progress_notifications_reach_the_caller():
+    """트윈의 progress 가 `notifications/progress` 로 호출자에게 닿는다 — 값은 증가한다."""
+    received: list = []
+
+    async def _on_progress(progress, total, message):
+        received.append((progress, message))
+
+    async def scenario(session: ClientSession):
+        result = await session.call_tool('move_to_named_target', {'target': 'ready', 'settle_sec': 0},
+                                         progress_callback=_on_progress)
+        await anyio.sleep(0.1)
+        return result
+
+    twin = _ProgressTwin()
+    server = build_server(TwinTools(twin))
+    options = server.create_initialization_options()
+
+    async def _run():
+        async with create_client_server_memory_streams() as ((c_read, c_write), (s_read, s_write)):
+            async with anyio.create_task_group() as tg:
+                tg.start_soon(lambda: server.run(s_read, s_write, options))
+                async with ClientSession(c_read, c_write) as session:
+                    await session.initialize()
+                    result = await scenario(session)
+                tg.cancel_scope.cancel()
+        return result
+
+    result = anyio.run(_run)
+    assert result.is_error is not True
+    assert [p for p, _ in received] == [0.0, 30.0, 80.0]
+    assert received[-1][1] == 'move_to_named_target: executing trajectory (80%)'

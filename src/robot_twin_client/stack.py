@@ -60,7 +60,7 @@ from .client import (DEFAULT_BASE_URL, OperationFailed, RobotTwinClient, TwinErr
 from .ops import set_gripper
 from .geometry import DOWN, center_of, grasp_pose_of
 from .panda_hand import tcp_from_arm_pose
-from .pick_n_place import pick, place, return_home
+from .pick_n_place import pick_failure, place_failure, return_home
 
 
 # 받침 상면과 얹는 물체 사이에 두는 틈(m). 0 으로 딱 맞추면 접촉이 먼저 나서
@@ -224,7 +224,22 @@ def reset_and_stack(twin: RobotTwinClient, source_name: str, base_name: str, *,
 def stack(twin: RobotTwinClient, source_name: str, base_name: str, *,
           clearance_m: float = DEFAULT_CLEARANCE_M, gap_m: float = DEFAULT_GAP_M,
           require_grasp: bool = True, home: Optional[str] = 'ready') -> bool:
-    """`source_name` 을 집어 `base_name` 위에 쌓는다.
+    """`source_name` 을 집어 `base_name` 위에 쌓는다. `stack_failure` 의 bool 판이다."""
+    failure = stack_failure(twin, source_name, base_name, clearance_m=clearance_m, gap_m=gap_m,
+                            require_grasp=require_grasp, home=home)
+    if failure:
+        print(failure)
+    return failure is None
+
+
+def stack_failure(twin: RobotTwinClient, source_name: str, base_name: str, *,
+                  clearance_m: float = DEFAULT_CLEARANCE_M, gap_m: float = DEFAULT_GAP_M,
+                  require_grasp: bool = True, home: Optional[str] = 'ready') -> Optional[str]:
+    """`stack` 과 같다. 시퀀스를 끝까지 돌면 `None`, 아니면 **멈춘 단계와 이유**를 돌려준다.
+
+    이유는 `'집기: 하강 실패 (오차 7.6 mm)'` 꼴이다 — 수집이 에피소드 metadata 의 `error` 로
+    남겨 bag · DB 에서 실패를 가려 보게 한다. `None` 은 *시퀀스 완주*이지 작업 성공이 아니다
+    (판정은 `verify_stacked`).
 
     **접근·이송 높이를 두 지점에 공통으로 잡는다.** 집는 쪽 위와 놓는 쪽 위의 높이가
     다르면 그 사이 직선이 낮은 쪽으로 기울어 이미 놓인 물체를 스칠 수 있다.
@@ -247,8 +262,9 @@ def stack(twin: RobotTwinClient, source_name: str, base_name: str, *,
     print(f"{source_name} ({grasp['position']['x']:.3f}, {grasp['position']['y']:.3f}, "
           f"{grasp['position']['z']:.3f}) -> {base_name} 위,  이송 높이 {transit_z:.3f}")
 
-    if not pick(twin, _at_height(grasp, transit_z), grasp, require_grasp=require_grasp):
-        return False
+    failure = pick_failure(twin, _at_height(grasp, transit_z), grasp, require_grasp=require_grasp)
+    if failure:
+        return f'집기: {failure}'
 
     offset = held_offset(twin, source_name)
     print(f"물린 오프셋 dx={offset['x'] * 1000:+.1f} dy={offset['y'] * 1000:+.1f} "
@@ -259,13 +275,14 @@ def stack(twin: RobotTwinClient, source_name: str, base_name: str, *,
     # 쥔 물체가 함께 돌아 물림이 흔들린다.
     target = stack_pose_of(scene_object(twin, base_name), half_height_of(source),
                            offset, gap_m=gap_m, orientation=grasp['orientation'])
-    if not place(twin, _at_height(target, transit_z), target):
-        return False
+    failure = place_failure(twin, _at_height(target, transit_z), target)
+    if failure:
+        return f'놓기: {failure}'
 
     # 복귀 실패는 **물체가 이미 놓인 뒤**라 작업 성패를 뒤집지 않는다.
     if home:
         return_home(twin, home)
-    return True
+    return None
 
 
 def iteration_seeds(seed: Optional[int], times: int) -> list:

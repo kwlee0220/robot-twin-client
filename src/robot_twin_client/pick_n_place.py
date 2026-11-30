@@ -53,9 +53,30 @@ from .panda_hand import TCP_OFFSET_M, tcp_from_arm_pose, to_arm_command
 SETTLE_SEC = 10.0
 
 
-def pick(twin: RobotTwinClient, above: dict, grasp: dict, *,
-         require_grasp: bool = True) -> bool:
-    """접근 → 하강 → 파지 → 상승. 각 단계의 결과를 확인하고 진행한다.
+def motion_detail(check: dict) -> str:
+    """`move_linear_verified` 결과에서 실패를 설명하는 꼬리 — `' (오차 7.6 mm)'` 꼴. 없으면 ''."""
+    parts = []
+    if check.get('error_m') is not None:
+        parts.append(f"오차 {check['error_m'] * 1000:.1f} mm")
+    if check.get('reason'):
+        parts.append(str(check['reason']))
+    if check.get('moveit_error'):
+        parts.append(f"MoveIt {check['moveit_error']}")
+    elif check.get('why'):
+        parts.append(str(check['why']))
+    return f" ({', '.join(parts)})" if parts else ''
+
+
+def _move(twin: RobotTwinClient, pose: dict, what: str) -> Optional[str]:
+    check = move_linear_verified(twin, to_arm_command(pose), settle_sec=SETTLE_SEC)
+    return None if check['reached'] else what + motion_detail(check)
+
+
+def pick_failure(twin: RobotTwinClient, above: dict, grasp: dict, *,
+                 require_grasp: bool = True) -> Optional[str]:
+    """접근 → 하강 → 파지 → 상승. 성공이면 `None`, 아니면 **멈춘 단계와 이유**를 돌려준다.
+
+    이유는 수집이 에피소드 metadata 의 `error` 로 남긴다 — bag · DB 에서 실패를 가려 볼 수 있게.
 
     `require_grasp=False` 는 **mock 백엔드 전용 우회**다. mock 은 물리가 없어 물체를
     물어도 `stalled` 가 서지 않는다. 판정을 그대로 적용하면 mock 에서는 파지에서
@@ -67,44 +88,59 @@ def pick(twin: RobotTwinClient, above: dict, grasp: dict, *,
     인자와 `--allow-empty-grasp` 를 함께 없앤다. 파지 실패는 원칙대로 오류다.
     """
     if not set_gripper(twin, 'open')['reached_goal']:
-        print('그리퍼를 열지 못했다'); return False
+        return '그리퍼를 열지 못했다'
 
-    # 접근 지점까지는 자유 계획이 맞지만 move_to_pose 가 미구현이라 직선으로 간다.
-    if not move_linear_verified(twin, to_arm_command(above), settle_sec=SETTLE_SEC)['reached']:
-        print('접근 실패'); return False
-    if not move_linear_verified(twin, to_arm_command(grasp), settle_sec=SETTLE_SEC)['reached']:
-        print('하강 실패'); return False
+    # 접근 지점까지도 직선으로 간다 — 트윈은 자유 계획 연산(move_to_pose)을 두지 않는다.
+    failure = _move(twin, above, '접근 실패') or _move(twin, grasp, '하강 실패')
+    if failure:
+        return failure
 
     # 힘을 주며 닫는다. 물체를 물면 stalled 로 끝나고, 끝까지 닫혔다면 빈손이다.
-    if not set_gripper(twin, 'grasp')['stalled']:
+    gripper = set_gripper(twin, 'grasp')
+    if not gripper['stalled']:
         if require_grasp:
-            print('아무것도 잡지 못했다'); return False
+            width = gripper.get('width')
+            return '아무것도 잡지 못했다' + (f' (폭 {width * 1000:.1f} mm)' if isinstance(width, (int, float)) else '')
         print('경고: 파지되지 않았지만 계속한다 (--allow-empty-grasp)')
 
-    return move_linear_verified(twin, to_arm_command(above), settle_sec=SETTLE_SEC)['reached']
+    return _move(twin, above, '파지 후 상승 실패')
 
 
-def place(twin: RobotTwinClient, above: dict, target: dict) -> bool:
-    """접근 → 하강 → 놓기 → 상승. 물체를 쥔 상태에서 시작한다.
+def pick(twin: RobotTwinClient, above: dict, grasp: dict, *,
+         require_grasp: bool = True) -> bool:
+    """`pick_failure` 의 bool 판 — 실패하면 이유를 출력하고 `False`."""
+    failure = pick_failure(twin, above, grasp, require_grasp=require_grasp)
+    if failure:
+        print(failure)
+    return failure is None
 
-    **대기 자세 복귀는 하지 않는다.** 복귀는 놓기가 아니라 그 다음 일이고, 호출자가
-    이어서 무엇을 할지(다음 물체를 집는다 / 끝낸다)에 따라 필요 여부가 갈린다.
-    복귀까지 원하면 `return_home` 을 이어서 부른다.
+
+def place_failure(twin: RobotTwinClient, above: dict, target: dict) -> Optional[str]:
+    """접근 → 하강 → 놓기 → 상승. 성공이면 `None`, 아니면 멈춘 단계와 이유.
+
+    물체를 쥔 상태에서 시작한다. **대기 자세 복귀는 하지 않는다.** 복귀는 놓기가 아니라
+    그 다음 일이고, 호출자가 이어서 무엇을 할지(다음 물체를 집는다 / 끝낸다)에 따라 필요
+    여부가 갈린다. 복귀까지 원하면 `return_home` 을 이어서 부른다.
     """
     # pick 이 끝난 지점과 여기 above 는 높이가 같다 — 직선으로 이어도 바닥을 스치지 않는다.
-    if not move_linear_verified(twin, to_arm_command(above), settle_sec=SETTLE_SEC)['reached']:
-        print('놓을 자리 접근 실패'); return False
-    if not move_linear_verified(twin, to_arm_command(target), settle_sec=SETTLE_SEC)['reached']:
-        print('하강 실패'); return False
+    failure = _move(twin, above, '놓을 자리 접근 실패') or _move(twin, target, '하강 실패')
+    if failure:
+        return failure
 
     # 놓을 때는 힘이 필요 없다. 끝까지 열려야(reached_goal) 물체가 손을 떠난 것이다.
     if not set_gripper(twin, 'open')['reached_goal']:
-        print('그리퍼를 열지 못했다 — 아직 쥐고 있다'); return False
+        return '그리퍼를 열지 못했다 — 아직 쥐고 있다'
 
-    if not move_linear_verified(twin, to_arm_command(above), settle_sec=SETTLE_SEC)['reached']:
-        print('상승 실패 — 물체는 놓았다'); return False
+    failure = _move(twin, above, '상승 실패')
+    return failure + ' — 물체는 놓았다' if failure else None
 
-    return True
+
+def place(twin: RobotTwinClient, above: dict, target: dict) -> bool:
+    """`place_failure` 의 bool 판 — 실패하면 이유를 출력하고 `False`."""
+    failure = place_failure(twin, above, target)
+    if failure:
+        print(failure)
+    return failure is None
 
 
 def return_home(twin: RobotTwinClient, home: str = 'ready') -> bool:

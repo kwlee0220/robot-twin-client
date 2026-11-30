@@ -27,6 +27,12 @@ rosbag 을 띄워도 **에피소드가 안 잘려 학습 데이터가 한 건도
 
     robot-twin-collect --repeat 20
     robot-twin-collect --repeat 20 --seed 100      # 재현 가능한 20회
+    robot-twin-collect --repeat 20 -v              # 단계별 진행 · 판정 · 요약까지 본다
+
+**기본 출력은 에피소드 머리줄(`--- 에피소드 i/N  seed=…`) 뿐이다.** 나머지(단계 진행 · 판정 ·
+요약)는 `-v` 를 줄 때만 낸다 — `main` 이 stdout 을 통째로 버리고 머리줄만 원래 stdout 에 쓴다
+(`stack` · `pick_n_place` · `scene_reset` 의 `print` 까지 함께 조용해진다). **시작 전에 멈추는
+오류는 stderr 로 늘 낸다** — 숨기면 아무 말 없이 종료 코드 1 로 끝난다.
 """
 
 from __future__ import annotations
@@ -34,15 +40,19 @@ from __future__ import annotations
 from typing import Optional, Sequence
 
 import argparse
+import contextlib
 import json
+import os
+import sys
 import urllib.error
+from typing import TextIO
 
 from robot_twin_client.client import (DEFAULT_BASE_URL, OperationFailed, RobotTwinClient, TwinError,
                                       WrongBackend, require_backend)
 from robot_twin_client.ops import set_gripper
 from robot_twin_client.pick_n_place import return_home
 from robot_twin_client.stack import (DEFAULT_CLEARANCE_M, DEFAULT_GAP_M, DEFAULT_SCENE,
-                                     iteration_seeds, reset_scene, stack, verify_stacked)
+                                     iteration_seeds, reset_scene, stack_failure, verify_stacked)
 
 DEFAULT_TASK_LABEL = 'stack_block_on_cylinder'
 
@@ -74,13 +84,18 @@ def collect_episode(twin: RobotTwinClient, source_name: str, base_name: str, *,
     # 세션 경계는 `outputs` 로 부른다 — 동기 연산이라 `run` 은 `FAILED` 를 예외 없이 돌려주고,
     # 그러면 에피소드가 안 열렸는데 쌓기를 돌려 **데이터 없는 성공**이 기록된다.
     twin.outputs('start_episode')
+    # **멈춘 이유를 metadata 의 `error` 로 남긴다** (2026-11-28). 예전에는 예외일 때만 남겨, 시퀀스가
+    # 조용히 멈춘 실패(접근 · 하강 · 파지)는 bag 에 `sequence_completed: false` 만 남고 이유는
+    # 클라이언트 출력과 함께 사라졌다.
     try:
-        done = stack(twin, source_name, base_name, home=home, **kwargs)
+        failure = stack_failure(twin, source_name, base_name, home=home, **kwargs)
     except (KeyError, ValueError, TwinError, OperationFailed, TimeoutError) as exc:
-        done, failure = False, f'{type(exc).__name__}: {exc}'
+        failure = f'{type(exc).__name__}: {exc}'
         print(f'    쌓기 예외: {failure}')
     else:
-        failure = None
+        if failure:
+            print(f'    쌓기 중단: {failure}')
+    done = failure is None
 
     # **성공 판정은 `stack` 의 반환값이 아니라 `verify_stacked` 다** — 반환값은
     # *시퀀스 완주*이지 작업 성공이 아니다(2026-09-19 실측: "상승 실패 — 물체는 놓았다").
@@ -91,6 +106,9 @@ def collect_episode(twin: RobotTwinClient, source_name: str, base_name: str, *,
         except (TwinError, OperationFailed, KeyError) as exc:   # noqa: BLE001
             failure = failure or f'판정 실패: {type(exc).__name__}: {exc}'
     ok = bool(done and check and check['stacked'])
+    if done and check is not None and not ok:
+        failure = (f"얹히지 않았다 (가로 어긋남 {check['lateral_m'] * 1000:.1f} mm, "
+                   f"높이차 {check['height_gap_m'] * 1000:.1f} mm)")
 
     # 재현에 필요한 것을 붙인다 — seed 만으로는 배치 추출 방식이 바뀌면 재현이 깨진다.
     metadata = {'seed': seed, 'scene': scene, 'source': source_name, 'base': base_name,
@@ -111,8 +129,11 @@ def collect_episode(twin: RobotTwinClient, source_name: str, base_name: str, *,
 
 def collect(twin: RobotTwinClient, source_name: str, base_name: str, *, times: int,
             task_label: str = DEFAULT_TASK_LABEL, scene: str = DEFAULT_SCENE,
-            seed: Optional[int] = None, **kwargs) -> list:
+            seed: Optional[int] = None, progress: Optional[TextIO] = None, **kwargs) -> list:
     """세션을 열고 `times` 개의 에피소드를 모은 뒤 닫는다.
+
+    `progress` 는 에피소드 머리줄을 쓸 스트림이다 — 기본은 그때의 `sys.stdout`. `main` 은 stdout 을
+    버릴 때(`-v` 없음) 원래 stdout 을 넘겨 머리줄만 남긴다.
 
     **한 회가 실패해도 멈추지 않는다** — 실패한 에피소드도 학습 데이터이고, 성공률을
     알려면 끝까지 돌아야 한다. 다만 실패한 회는 그리퍼를 열고 넘어간다: 물체를 쥔 채
@@ -125,7 +146,7 @@ def collect(twin: RobotTwinClient, source_name: str, base_name: str, *, times: i
     results = []
     try:
         for index, episode_seed in enumerate(iteration_seeds(seed, times), start=1):
-            print(f'--- 에피소드 {index}/{times}  seed={episode_seed}')
+            print(f'--- 에피소드 {index}/{times}  seed={episode_seed}', file=progress or sys.stdout, flush=True)
             try:
                 result = collect_episode(twin, source_name, base_name, scene=scene,
                                          seed=episode_seed, **kwargs)
@@ -198,53 +219,69 @@ def _parse_args(argv: Optional[Sequence[str]]) -> argparse.Namespace:
     parser.add_argument('--home', default='ready')
     parser.add_argument('--summary-json', metavar='PATH',
                         help='회차별 결과를 JSON 으로 남긴다 (seed·배치·판정)')
+    parser.add_argument('-v', '--verbose', action='store_true',
+                        help='단계별 진행 · 판정 · 요약까지 출력한다 (기본은 에피소드 머리줄만)')
     return parser.parse_args(argv)
+
+
+def _fatal(message: str) -> None:
+    """시작 전에 멈추는 오류 — `-v` 와 무관하게 stderr 로 낸다."""
+    print(message, file=sys.stderr, flush=True)
 
 
 def main(argv: Optional[Sequence[str]] = None) -> int:
     args = _parse_args(argv)
+    progress = sys.stdout
+    with contextlib.ExitStack() as stack:
+        if not args.verbose:
+            stack.enter_context(contextlib.redirect_stdout(stack.enter_context(open(os.devnull, 'w'))))
+        return _run(args, progress)
+
+
+def _run(args: argparse.Namespace, progress: TextIO) -> int:
     twin = RobotTwinClient(base_url=args.url, twin_id=args.twin_id, agent='robot-twin-collect')
 
     try:
         health = twin.health()
     except urllib.error.URLError as exc:
-        print(f'트윈에 연결하지 못했다 ({twin.base}): {exc.reason}')
+        _fatal(f'트윈에 연결하지 못했다 ({twin.base}): {exc.reason}')
         return 1
     if health['move_group'] != 'READY':
-        print(f"move_group 미준비: {health.get('move_group_error')}")
+        _fatal(f"move_group 미준비: {health.get('move_group_error')}")
         return 1
     # 학습 데이터라 끄는 옵션을 두지 않는다 — mock 쌓기는 얹히지 않아 실패 에피소드만 쌓인다.
     try:
         require_backend(twin, 'panda_isaac', purpose='쌓기 수집')
     except WrongBackend as exc:
-        print(exc)
+        _fatal(str(exc))
         return 1
     if args.repeat < 1:
-        print('--repeat 은 1 이상이어야 한다')
+        _fatal('--repeat 은 1 이상이어야 한다')
         return 2
 
     # **세션 변수가 없으면 수집 계층이 안 떠 있는 것이다.** 그대로 돌면 경계만 찍히고
     # 아무것도 저장되지 않으므로 여기서 멈춘다 — 다 돌린 뒤 빈 결과를 보는 것보다 낫다.
     if health.get('variables', {}).get('session_state') not in ('OK', None):
-        print(f"session_state 를 읽을 수 없다 ({health['variables'].get('session_state')}) — "
-              f'rdfp_collect 가 떠 있는지 본다')
+        _fatal(f"session_state 를 읽을 수 없다 ({health['variables'].get('session_state')}) — "
+               f'rdfp_collect 가 떠 있는지 본다')
         return 1
 
     try:
         _close_stale_session(twin)
         results = collect(twin, args.source, args.base, times=args.repeat,
                           task_label=args.task_label, scene=args.scene, seed=args.seed,
-                          clearance_m=args.clearance, gap_m=args.gap, home=args.home)
+                          clearance_m=args.clearance, gap_m=args.gap, home=args.home,
+                          progress=progress)
     except TwinError as exc:
         # 503 이면 백엔드 부재다 — 세션 연산은 session_control_node(rdfp_collect)가 없을 때다.
-        print(f'거절됨: {exc}')
+        _fatal(f'거절됨: {exc}')
         return 1
     except OperationFailed as exc:
         # 세션을 열거나 닫는 연산이 접수 뒤 거절됐다 — 대개 상태 불일치다.
-        print(f'세션 연산 실패: {exc}')
+        _fatal(f'세션 연산 실패: {exc}')
         return 1
     except KeyboardInterrupt:
-        print('\n중단됨 — 세션은 닫았다')
+        _fatal('\n중단됨 — 세션은 닫았다')
         return 130
 
     good = [r for r in results if r['ok']]

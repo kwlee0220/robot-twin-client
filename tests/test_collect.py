@@ -55,7 +55,7 @@ def test_main_reports_a_refused_session_instead_of_crashing(monkeypatch, capsys)
     monkeypatch.setattr(collect, 'RobotTwinClient', lambda **kwargs: twin)
 
     assert collect.main(['--repeat', '1']) == 1
-    assert 'PRECONDITION_FAILED' in capsys.readouterr().out
+    assert 'PRECONDITION_FAILED' in capsys.readouterr().err
 
 
 def test_main_refuses_a_twin_of_another_environment(monkeypatch, capsys) -> None:
@@ -65,7 +65,7 @@ def test_main_refuses_a_twin_of_another_environment(monkeypatch, capsys) -> None
     monkeypatch.setattr(collect, 'RobotTwinClient', lambda **kwargs: twin)
 
     assert collect.main(['--repeat', '1']) == 1
-    assert 'panda_mock' in capsys.readouterr().out
+    assert 'panda_mock' in capsys.readouterr().err
     assert twin.calls == []                      # 세션도 안 열었다
 
 
@@ -80,7 +80,7 @@ def _main_with(monkeypatch, results):
     monkeypatch.setattr(collect, 'RobotTwinClient', lambda **kwargs: twin)
     monkeypatch.setattr(collect, '_close_stale_session', lambda twin: None)
     monkeypatch.setattr(collect, 'collect', lambda *a, **kw: results)
-    return collect.main(['--repeat', str(len(results))])
+    return collect.main(['--repeat', str(len(results)), '-v'])
 
 
 def test_failed_task_episodes_still_exit_zero(monkeypatch, capsys) -> None:
@@ -107,3 +107,86 @@ def test_home_failure_leaves_no_episode(monkeypatch) -> None:
     result = collect.collect_episode(twin, 'cube_0', 'cube_0')
     assert result['episode'] is False
     assert 'start_episode' not in _ops(twin)
+
+
+# ----- 출력 수준 (2026-11-28) -------------------------------------------------
+#
+# 기본은 에피소드 머리줄만 낸다. 나머지는 `-v` 일 때만 — 단, 시작 전에 멈추는 오류는 늘 stderr 로.
+
+def _run_one(monkeypatch, *argv):
+    twin = FakeTwin(session_state='IDLE')
+    twin.health = lambda: {'move_group': 'READY', 'variables': {'session_state': 'OK'}}
+    monkeypatch.setattr(collect, 'RobotTwinClient', lambda **kwargs: twin)
+    monkeypatch.setattr(collect, '_close_stale_session', lambda twin: None)
+
+    def fake_episode(*a, **kw):
+        print('    단계 진행 메시지')
+        return {'ok': True, 'seed': kw['seed'], 'episode': True,
+                'check': {'lateral_m': 0.001, 'height_gap_m': 0.0, 'stacked': True}}
+    monkeypatch.setattr(collect, 'collect_episode', fake_episode)
+    return collect.main(['--repeat', '2', '--seed', '7', *argv])
+
+
+def test_default_output_is_only_the_episode_headers(monkeypatch, capsys) -> None:
+    assert _run_one(monkeypatch) == 0
+    out = capsys.readouterr().out
+    assert out.splitlines() == ['--- 에피소드 1/2  seed=7', '--- 에피소드 2/2  seed=8']
+
+
+def test_verbose_shows_everything(monkeypatch, capsys) -> None:
+    assert _run_one(monkeypatch, '-v') == 0
+    out = capsys.readouterr().out
+    assert '--- 에피소드 1/2  seed=7' in out
+    assert '단계 진행 메시지' in out
+    assert '가로 어긋남' in out
+    assert '작업 성공 2 건' in out
+
+
+def test_fatal_errors_are_shown_without_verbose(monkeypatch, capsys) -> None:
+    twin = FakeTwin(backend='panda_mock')
+    twin.health = lambda: {'move_group': 'READY', 'variables': {'session_state': 'OK'}}
+    monkeypatch.setattr(collect, 'RobotTwinClient', lambda **kwargs: twin)
+    assert collect.main(['--repeat', '1']) == 1
+    captured = capsys.readouterr()
+    assert captured.out == ''
+    assert 'panda_mock' in captured.err
+
+
+# ----- 실패 이유를 metadata 에 남긴다 (2026-11-28) ----------------------------
+#
+# 예전에는 예외일 때만 남겨, 조용히 멈춘 실패는 bag 에 `sequence_completed: false` 만 남았다.
+
+def _stop_metadata(twin: FakeTwin) -> dict:
+    return [inputs for name, inputs in twin.calls if name == 'stop_episode'][-1]
+
+
+def test_a_stopped_sequence_records_why(monkeypatch) -> None:
+    monkeypatch.setattr(collect, 'stack_failure', lambda *a, **kw: '집기: 하강 실패 (오차 7.6 mm)')
+    twin = FakeTwin()
+    result = collect.collect_episode(twin, 'cube_0', 'cube_0')
+    stop = _stop_metadata(twin)
+    assert stop['outcome'] == 'failure'
+    assert stop['metadata']['error'] == '집기: 하강 실패 (오차 7.6 mm)'
+    assert stop['metadata']['sequence_completed'] is False
+    assert result['error'] == '집기: 하강 실패 (오차 7.6 mm)'
+
+
+def test_not_stacked_records_the_measured_miss(monkeypatch) -> None:
+    monkeypatch.setattr(collect, 'stack_failure', lambda *a, **kw: None)
+    monkeypatch.setattr(collect, 'verify_stacked', lambda *a, **kw: {
+        'stacked': False, 'lateral_m': 0.0312, 'height_gap_m': -0.045})
+    twin = FakeTwin()
+    collect.collect_episode(twin, 'cube_0', 'cube_0')
+    error = _stop_metadata(twin)['metadata']['error']
+    assert error == '얹히지 않았다 (가로 어긋남 31.2 mm, 높이차 -45.0 mm)'
+
+
+def test_success_has_no_error(monkeypatch) -> None:
+    monkeypatch.setattr(collect, 'stack_failure', lambda *a, **kw: None)
+    monkeypatch.setattr(collect, 'verify_stacked', lambda *a, **kw: {
+        'stacked': True, 'lateral_m': 0.001, 'height_gap_m': 0.0})
+    twin = FakeTwin()
+    collect.collect_episode(twin, 'cube_0', 'cube_0')
+    stop = _stop_metadata(twin)
+    assert stop['outcome'] == 'success'
+    assert 'error' not in stop['metadata']

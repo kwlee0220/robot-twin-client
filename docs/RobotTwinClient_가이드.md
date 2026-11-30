@@ -214,10 +214,24 @@ else:
 
 | 메서드 | 용도 | 실패 처리 |
 |---|---|---|
-| `run(operation, inputs=None, *, poll_sec=0.5, timeout_sec=120.0)` | 실행 상태와 오류를 직접 판단할 때 | 연산이 실패로 종료해도 상태 dict를 반환 |
+| `run(operation, inputs=None, *, poll_sec=0.5, timeout_sec=120.0, on_progress=None)` | 실행 상태와 오류를 직접 판단할 때 | 연산이 실패로 종료해도 상태 dict를 반환 |
 | `outputs(operation, inputs=None, **kwargs)` | 정상 종료한 연산의 출력이 필요할 때 | 상태가 `COMPLETED`가 아니면 `OperationFailed`, 정상이면 `outputs` dict |
 
 두 메서드는 `POST /operations/{operation}`을 호출한다. HTTP 200이면 동기 결과를 반환하고, HTTP 202이면 응답의 `session_endpoint`를 조회하여 상태가 `RUNNING`에서 벗어날 때까지 기다린다. `inputs`는 위치 인자나 키워드 인자로 전달할 수 있고, `poll_sec`·`timeout_sec`는 키워드로만 지정한다. `outputs()`는 이 두 시간 관련 인자를 `run()`에 전달한다. 정상 종료했으나 `outputs`가 없거나 비어 있으면 빈 dict를 반환한다.
+
+**진행 알림.** 비동기 연산을 폴링하는 동안 세션의 `phase`·`progress`·`message` 가 바뀌면 `on_progress` 에 `ProgressUpdate(operation, session_endpoint, phase, progress, message)` 를 알린다. 같은 값이 다시 오면 알리지 않고, 동기 연산은 알리지 않는다. 트윈은 이동 연산이 실행을 시작한 뒤에만 `progress`(계획한 궤적 길이 대비 경과, %)를 싣는다 — 계획 중에는 `None` 이고, 실행 중에는 99를 넘지 않으며, 정착 대기(`SETTLING`)에서 100이다. 추종 지연이나 시뮬레이터 정지는 반영하지 않는 추정치다.
+
+`on_progress` 를 주지 않으면 문맥 변수 `robot_twin_client.progress_listener` 의 수신자를 쓴다. 검증 헬퍼(`move_linear_verified` 등)나 peg 절차처럼 `run()` 을 안쪽에서 부르는 경로도 호출부를 고치지 않고 알림을 받으려면 이 변수를 건다. 수신자가 예외를 내도 연산은 계속된다.
+
+```python
+from robot_twin_client import progress_listener
+
+token = progress_listener.set(lambda u: print(u.operation, u.progress, u.message))
+try:
+    move_linear_verified(twin, pose, settle_sec=10)
+finally:
+    progress_listener.reset(token)
+```
 
 다음은 이미 준비한 `command_pose`로 연산 상태를 직접 검사하는 패턴이다. 이 코드는 실행하면 이동 명령을 보낸다.
 
