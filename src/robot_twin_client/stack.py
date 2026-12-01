@@ -27,7 +27,7 @@
 수 없다 — 그래서 붙은 트윈이 Isaac(`backend: panda_isaac`)이 아니면 시작하지 않는다.
 `--twin-id` 기본값은 Isaac 트윈의 id `panda01` 이지만, id 는 설정에서 바꿀 수 있어 환경
 판정의 근거가 못 되므로 트윈 메타로 확인한다(`require_backend`). mock 에서 시퀀스만 디버그하려면
-`--any-backend` 로 끈다(그때는 `--twin-id mock01` 도 준다).
+`--any-backend` 로 끈다(그때는 `--config` 로 띄운 그 트윈의 id 를 `--twin-id` 로 준다).
 
 **반복 실행** — `--repeat N` 을 주면 N 번 돈다. 매 회 시작 전에 `home` 으로 가고
 씬을 새로 배치하며, 씨앗은 회마다 다르다(`--seed` 를 주면 그것에서 파생해 실행 전체가

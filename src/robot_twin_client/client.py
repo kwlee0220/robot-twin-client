@@ -19,7 +19,7 @@ import urllib.request
 
 DEFAULT_BASE_URL = 'http://127.0.0.1:8801'
 # 기본으로 붙는 트윈 — 펑션베이 트윈 `rdfp01` (2026-10-25). 출하 트윈은 환경마다 id 가 달라
-# (`rdfp01` · `panda01` · `mock01`) 다른 환경에 붙을 때는 id 를 준다. 틀리면 404 다.
+# (`rdfp01` · `panda01`) 다른 환경에 붙을 때는 id 를 준다. 틀리면 404 다.
 DEFAULT_TWIN_ID = 'rdfp01'
 
 # 트윈의 감사 로그가 요청마다 `User-Agent` 를 남긴다 (트윈 설계서 8.2). urllib 기본값
@@ -149,7 +149,7 @@ class TwinError(Exception):
 class WrongBackend(Exception):
     """떠 있는 트윈이 이 작업이 요구하는 환경(백엔드)이 아니다.
 
-    출하 트윈은 환경마다 id 가 다르지만(`rdfp01` · `panda01` · `mock01`, 2026-10-25) id 는
+    출하 트윈은 환경마다 id 가 다르지만(`rdfp01` · `panda01`, 2026-10-25) id 는
     사용자가 설정에서 바꿀 수 있으므로 **환경 판정의 근거로 삼지 않는다** — 트윈 메타의
     `backend` 로 본다. 확인하지 않으면 Isaac 물리가 필요한
     쌓기가 mock 트윈에 붙어 에러 없이 엉뚱하게 돈다.

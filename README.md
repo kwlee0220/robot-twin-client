@@ -344,7 +344,7 @@ ros2 launch robot_control panda_mock.launch.py
 
 # 터미널 B — 트윈 (rdfp_ws)
 rdfp_env
-./scripts/run_robot_twin.sh --twin mock01   # --twin 은 필수다 (mock01 · panda01 · rdfp01)
+./scripts/run_robot_twin.sh --twin panda01  # --twin 은 필수다 (panda01 · rdfp01)
 ```
 
 `rdfp_env` 는 rdfp_ws 머신의 옵트인 셸 함수다(`~/.bashrc` 가 정의만 한다). 켜지 않고

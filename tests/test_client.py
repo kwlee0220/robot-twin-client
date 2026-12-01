@@ -243,7 +243,7 @@ def test_outputs_treats_a_missing_outputs_key_as_empty() -> None:
 
 # ----- 환경 확인 --------------------------------------------------------------
 #
-# 출하 트윈은 환경마다 id 가 다르다 (2026-10-25 — `rdfp01` · `panda01` · `mock01`). 기본
+# 출하 트윈은 환경마다 id 가 다르다 (2026-10-25 — `rdfp01` · `panda01`). 기본
 # 접속 대상은 펑션베이 트윈이고, 환경은 id 가 아니라 트윈 메타의 `backend` 로 안다.
 
 def test_default_target_is_the_functionbay_twin() -> None:

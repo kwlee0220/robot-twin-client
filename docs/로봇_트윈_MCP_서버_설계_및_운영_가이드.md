@@ -94,7 +94,7 @@ uv sync --extra mcp
 ./sbin/register_mcp_server.sh --name robot-twin-02 --url http://127.0.0.1:8802 --twin-id panda02
 ```
 
-원격 서버는 `--url`에 그 서버 루트(예: `https://twin.example:8801`)를 준다. 경로가 붙은 URL은 거부된다. 등록 이름은 백엔드 선택 기능이 아니다. 제공 트윈은 환경마다 ID가 다르다(펑션베이 `rdfp01`, Isaac `panda01`, mock `mock01` — 2026-10-25). **Isaac 트윈은 `panda01`**이므로 `./sbin/register_mcp_server.sh --name robot-twin-isaac --twin-id panda01`로 따로 등록한다(`rdfp_ws`에서는 `claude --mcp-config .mcp_isaac.json`). 여러 로봇의 동시 운영은 ID·포트뿐 아니라 ROS 제어 경로도 분리해야 한다.
+원격 서버는 `--url`에 그 서버 루트(예: `https://twin.example:8801`)를 준다. 경로가 붙은 URL은 거부된다. 등록 이름은 백엔드 선택 기능이 아니다. 제공 트윈은 환경마다 ID가 다르다(펑션베이 `rdfp01`, Isaac `panda01` — 2026-10-25). **Isaac 트윈은 `panda01`**이므로 `./sbin/register_mcp_server.sh --name robot-twin-isaac --twin-id panda01`로 따로 등록한다(`rdfp_ws`에서는 `claude --mcp-config .mcp_isaac.json`). 여러 로봇의 동시 운영은 ID·포트뿐 아니라 ROS 제어 경로도 분리해야 한다.
 
 2026-10-23에 서버 인자가 `--host`·`--port`에서 `--url` 하나로 바뀌었다. 그 전에 옛 인자를 넣어 등록한 것은 서버가 `unrecognized arguments`로 기동하지 못하므로 이 스크립트로 다시 등록한다. 인자 없이 등록했다면(`rdfp_ws`의 `.mcp*.json`처럼) 그대로 쓴다.
 
@@ -132,11 +132,10 @@ uv sync --extra mcp
 
 | 환경 | 터미널 A: 제어 스택 | 터미널 B: 트윈 |
 |---|---|---|
-| mock | `ros2 launch robot_control panda_mock.launch.py` | `./scripts/run_robot_twin.sh --twin mock01` |
 | Isaac | `ros2 launch robot_control panda_isaac.launch.py` | `./scripts/run_robot_twin.sh --twin panda01` |
 | 펑션베이 | `ros2 launch robot_control panda_functionbay.launch.py` | `./scripts/run_robot_twin.sh --twin rdfp01` |
 
-제공 설정은 모두 포트 8801을 사용하므로 한 환경씩 실행한다. 트윈 ID는 펑션베이 `rdfp01`, Isaac `panda01`, mock `mock01`이다. 주소로 백엔드를 구별하지 말고 트윈 메타데이터의 `backend`를 확인한다. 사용자 설정은 `--config <path>`로 실행할 수 있다. 트윈 설정의 설치본을 사용하는 기동 방식이므로 소스 YAML을 바꾸면 관련 패키지를 다시 빌드한다.
+제공 설정은 모두 포트 8801을 사용하므로 한 환경씩 실행한다. 트윈 ID는 펑션베이 `rdfp01`, Isaac `panda01`이다(mock 트윈 설정 `mock01`은 2026-12-01에 삭제됐다). 주소로 백엔드를 구별하지 말고 트윈 메타데이터의 `backend`를 확인한다. 사용자 설정은 `--config <path>`로 실행할 수 있다. 트윈 설정의 설치본을 사용하는 기동 방식이므로 소스 YAML을 바꾸면 관련 패키지를 다시 빌드한다.
 
 ROS 터미널은 제어 스택과 트윈의 도메인·RMW를 맞춰야 한다. 제공 트윈 설정은 `ROS_DOMAIN_ID=31`, `RMW_IMPLEMENTATION=rmw_fastrtps_cpp`를 사용한다. `source install/setup.bash`만으로 도메인이 맞춰지지는 않는다. 환경 구성은 [ROS·Python 환경 안내](../../../ros/rdfp_ws/docs/python_env_guide.md), 서버 운영은 [로봇 트윈 사용자 가이드](../../../ros/rdfp_ws/docs/twin/로봇_트윈_사용자_가이드.md)를 따른다. 펑션베이의 Windows 시뮬레이터·재연결 순서는 [펑션베이 시뮬레이터 사용법](../../../ros/rdfp_ws/docs/backends/functionbay/펑션베이_시뮬레이터_사용법.md)을 참고한다.
 
@@ -166,7 +165,7 @@ ros2 launch rdfp rdfp_collect.launch.py backend:=panda_mock
 | `ENOENT` | 실행 파일·가상환경·프로젝트 절대 경로 확인. 필요하면 `uv sync --extra mcp` |
 | `CONNECTION_CLOSED` 또는 import 오류 | MCP 프로세스 stderr 확인. `mcp`·`jsonschema` 누락이면 extra를 다시 설치하고 재연결 |
 | `tools fetch failed` · `Connection refused` | 트윈 기동과 host·port 확인 |
-| HTTP 404 | 트윈 ID·변수·연산 이름 확인. 제공 설정은 `rdfp01`(펑션베이)·`panda01`(Isaac)·`mock01`(mock) |
+| HTTP 404 | 트윈 ID·변수·연산 이름 확인. 제공 설정은 `rdfp01`(펑션베이)·`panda01`(Isaac) |
 | 환경에 맞지 않는 도구 목록 | 실제 트윈의 `backend` 확인 후 MCP 서버에 재연결. 서버는 환경 교체를 감지해 카탈로그를 다시 읽지만 호스트의 목록은 재연결해야 갱신된다 |
 | `twin changed … nothing was executed` | 트윈 환경이 바뀌어 그 호출을 실행하지 않았다(§4.4). `read_state`로 상태를 다시 읽고 계획을 다시 세운 뒤 부른다 |
 | 도구 호출은 끝났는데 팔이 목표에 없음 | `isError`·`status`뿐 아니라 `reached`와 `why` 확인(§3.2) |
