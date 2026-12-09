@@ -27,6 +27,7 @@
 | `robot_twin_client/pick_n_place.py` | 5.9 / 5.10 | `pick` · `place` · **`reset_and_pick_and_place`**(씬 리셋 + 에피소드 경계), CLI `main`. 위 두 모듈의 이름을 호환용으로 다시 내보낸다 |
 | `robot_twin_client/stack.py` | — | **쌓기.** 물체를 집어 다른 물체 위에 얹는다 — `half_height_of`(타입별 치수 해석) · **`held_offset`**(쥔 뒤 실측 보정) · `await_fresh_scene`(리셋 반영 대기) · `stack` · **`reset_and_stack`** · `verify_stacked`, CLI `main` |
 | `robot_twin_client/peg_in_hole.py` | — | **peg-in-hole.** `pick_peg` · `place_peg` · `move_peg` — 구멍에 꽂고 빼는 절차와 **세 판정**(파지 오프셋 보정 · 기하 사전 확인 · 앉음 확인). CLI `robot-twin-peg` |
+| `robot_twin_client/collect_peg.py` | — | **peg-in-hole 수집.** `move_peg` 를 세션·에피소드 경계로 감싸고 회마다 `reset_scene peg_layout`. CLI `robot-twin-collect-peg` |
 | `robot_twin_client/mcp_server.py` | — | **MCP 서버.** 트윈 카탈로그를 LLM 도구로 노출한다 (아래 참고) |
 
 `ops.py` 가 따로 있는 이유는 **트윈의 `COMPLETED` 가 "도달했다" 는 뜻이 아니기** 때문이다. 직선 이동은 경로 일부만 실행돼도 성공으로 끝나고, 그리퍼는 물체를 물면 목표 폭에 못 미친 채(`reached_goal=False`, `stalled=True`) 끝난다. 판정을 한군데 모아 두고 `pick` / `place` 는 그 결과만 본다.
@@ -169,6 +170,19 @@ uv run robot-twin-peg --dry-run       # 판단만 하고 움직이지 않는다
 ⚠️ **고정물 밖에는 내려놓을 수 없다.** 시뮬레이터 씬에 `peg ↔ 탁자` 접촉이 정의돼 있지 않아, 고정물이 잡아 주지 않으면 물체가 탁자를 통과해 떨어진다(3회 확인, 낙하 가속도 −11.25 m/s² = 중력). 절차의 한계가 아니라 **씬의 한계**다 — 벤더 요청 B-14.
 
 ⚠️ **다루는 것은 서 있는 peg 뿐이다.** 쓰러진 것은 범위 밖이며 거부한다.
+
+### peg-in-hole 수집 — `robot-twin-collect-peg`
+
+`robot-twin-peg` 를 **학습 데이터 에피소드로** 모은다 — 펑션베이판 `robot-twin-collect` 다. 회마다 `reset_scene peg_layout`(에피소드 **밖**, 약 10 초 — 씬을 다시 시작해 팔이 `ready` 로 돌아가고 그리퍼가 열린다) → `start_episode` → peg 를 반대쪽 고정물로 옮겨 꽂기 → `stop_episode`(놓기 전에 앉음이 확인되면 `success`). 목적지는 리셋 결과의 peg `in` 의 반대쪽이다 — `rdfp01` 의 `peg_layout` 은 peg 를 항상 트레이에 꽂아 시작하므로(2026-12-07) 수집은 트레이 → 구멍이 된다.
+
+```bash
+uv run robot-twin-collect-peg --repeat 20
+uv run robot-twin-collect-peg --repeat 20 --seed 100 -v     # 재현 가능한 20회, 진행 출력
+```
+
+- **담는 쪽이 따로 떠 있어야 한다** — 워크스페이스의 `run_collect_functionbay.sh`(수집 계층 + rosbag). 이것은 경계만 찍는다.
+- **실패한 회는 그리퍼를 열지 않는다.** 고정물 밖에서 놓으면 peg 가 떨어지므로 쥔 채로 두고, 다음 회의 `reset_scene` 이 씬을 다시 시작해 복구한다. 그래서 다음 회가 바로 이어진다.
+- 실측(2026-12-06, t1): 3 회 3 성공(트레이 → 구멍 2, 구멍 → 트레이 1), 삽입 오차 0.01~0.19 mm, 에피소드 65~74 s. bag 한 세션에서 세 에피소드가 모두 `success` 로 잡히고 mp4 도 셋이었다.
 
 ### 쌓기 — `robot-twin-stack`
 

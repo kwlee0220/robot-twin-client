@@ -18,6 +18,9 @@ robot-twin-reset = "robot_twin_client.scene_reset:main"
 # 쌓기를 **학습 데이터 에피소드로** 모은다 — `stack` 을 세션·에피소드 경계로 감싼다.
 # ⚠️ 경계만 찍는다. 실제로 담는 `rdfp_collect` launch 와 rosbag 이 따로 떠 있어야 한다.
 robot-twin-collect = "robot_twin_client.collect:main"
+# 펑션베이 peg-in-hole 을 학습 데이터 에피소드로 모은다 — `peg_in_hole` 을 경계로 감싸고 매 회
+# `reset_scene peg_layout` 으로 배치를 바꾼다. 담는 쪽(`run_collect_functionbay.sh`)이 따로 떠 있어야 한다.
+robot-twin-collect-peg = "robot_twin_client.collect_peg:main"
 # MCP 서버. `mcp` extra 를 설치해야 동작한다 (`uv sync --extra mcp`).
 robot-twin-mcp = "robot_twin_client.mcp_server:main"
 

@@ -18,7 +18,8 @@ from robot_twin_client import geometry, panda_hand, peg_in_hole, pick_n_place
 _PKG = pathlib.Path(geometry.__file__).parent
 
 # 기반 층이 import 하면 안 되는 모듈 — 작업 모듈과 그 위.
-_UPPER = {'pick_n_place', 'stack', 'peg_in_hole', 'scene_reset', 'collect', 'mcp_server'}
+_UPPER = {'pick_n_place', 'stack', 'peg_in_hole', 'scene_reset', 'collect', 'collect_peg',
+          'mcp_server'}
 
 
 def _package_imports(name: str) -> set:

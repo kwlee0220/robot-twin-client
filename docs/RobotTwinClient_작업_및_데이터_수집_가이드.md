@@ -109,6 +109,7 @@ uv sync --extra mcp
 | `robot-twin-pick` | MoveGroup 준비 상태 + 백엔드(`panda_mock` 또는 `panda_isaac`). FunctionBay 트윈에서는 이동 전에 거부한다 |
 | `robot-twin-stack` | MoveGroup 준비 상태 + 백엔드(`panda_isaac`). `--any-backend`로 백엔드 검사를 생략할 수 있다(디버그 전용) |
 | `robot-twin-collect` | MoveGroup 준비 상태 + 백엔드(`panda_isaac`) + `session_state` 가용성. 백엔드 검사는 비활성화할 수 없다 |
+| `robot-twin-collect-peg` | MoveGroup 준비 상태 + 트윈 메타데이터에 `fixtures` 변수 존재 여부 + `session_state` 가용성 |
 | `robot-twin-peg` | 트윈 메타데이터에 `fixtures` 변수 존재 여부 |
 | `robot-twin-reset` | 카탈로그 조회 또는 `reset_scene` 호출(팔 이동 명령 없음) |
 
