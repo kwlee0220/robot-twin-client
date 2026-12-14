@@ -245,7 +245,7 @@ class ResetTwin(SceneTwin):
         self._stale_reads = stale_reads
 
     def read_raw(self, name: str) -> dict:
-        if name == 'ee_pose':
+        if name in ('ee_pose', 'joint_states'):
             return super().read_raw(name)
         assert name == 'scene_objects'
         self._ticks += 1
@@ -296,7 +296,7 @@ class _FreshEveryRead(SceneTwin):
         self.reads = 0
 
     def read_raw(self, name: str) -> dict:
-        if name == 'ee_pose':
+        if name in ('ee_pose', 'joint_states'):
             return super().read_raw(name)
         self.reads += 1
         return {'name': name, 'quality': 'OK', 'received_at': f'sample-{self.reads}',

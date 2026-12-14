@@ -50,6 +50,7 @@ from typing import TextIO
 from robot_twin_client.client import (DEFAULT_BASE_URL, OperationFailed, RobotTwinClient, TwinError,
                                       WrongBackend, require_backend)
 from robot_twin_client.ops import set_gripper
+from robot_twin_client.perturb import EpisodePerturbation, PerturbConfig
 from robot_twin_client.pick_n_place import return_home
 from robot_twin_client.stack import (DEFAULT_CLEARANCE_M, DEFAULT_GAP_M, DEFAULT_SCENE,
                                      iteration_seeds, reset_scene, stack_failure, verify_stacked)
@@ -59,7 +60,8 @@ DEFAULT_TASK_LABEL = 'stack_block_on_cylinder'
 
 def collect_episode(twin: RobotTwinClient, source_name: str, base_name: str, *,
                     scene: str = DEFAULT_SCENE, seed: int = 0,
-                    home: Optional[str] = 'ready', **kwargs) -> dict:
+                    home: Optional[str] = 'ready',
+                    perturb: Optional[PerturbConfig] = None, **kwargs) -> dict:
     """에피소드 하나를 수집한다. `{'ok', 'seed', 'placed', 'check'|'error'}` 를 돌려준다.
 
     **배치와 복귀는 에피소드 *밖*에서 한다.** `reset_scene` 은 물체를 순간이동시키고
@@ -70,7 +72,15 @@ def collect_episode(twin: RobotTwinClient, source_name: str, base_name: str, *,
     열린 채 두면 다음 `start_episode` 가 409 로 거부되어 **그 뒤 회차가 통째로 경계를
     잃는다.** 파지 실패도 유효한 학습 데이터이므로 `outcome=failure` 로 닫는 것이
     정상 경로다.
+
+    **바로잡기 시연** — `perturb` 를 주면 하강 경로에 섭동(P) · 바로잡기(C)를 끼우고, 가릴 연산을
+    metadata 의 `perturbation` 으로 남긴다. **섭동하지 않게 뽑힌 에피소드에도 남긴다** — 키가
+    없는 옛 에피소드와 "확률로 깨끗하게 모은" 에피소드를 export 가 가를 수 있게.
+    설계: rdfp_ws docs/learning/바로잡기_시연_수집_설계.md.
     """
+    perturbation = EpisodePerturbation.for_episode(perturb, seed) if perturb is not None else None
+    if perturbation is not None:
+        kwargs['perturbation'] = perturbation
     placed = reset_scene(twin, scene, seed)
     names = {o['name'] for o in placed}
     for name in (source_name, base_name):
@@ -117,11 +127,15 @@ def collect_episode(twin: RobotTwinClient, source_name: str, base_name: str, *,
         metadata['check'] = check
     if failure:
         metadata['error'] = failure
+    if perturbation is not None:
+        metadata['perturbation'] = perturbation.metadata()
     twin.outputs('stop_episode', {'outcome': 'success' if ok else 'failure',
                                   'metadata': metadata})
 
     # `episode` — 경계를 열고 닫는 데까지 성공했다(= 데이터에 에피소드가 하나 남는다).
     result = {'ok': ok, 'seed': seed, 'placed': placed, 'check': check, 'episode': True}
+    if perturbation is not None:
+        result['perturbation'] = metadata['perturbation']
     if failure:
         result['error'] = failure
     return result
@@ -217,6 +231,17 @@ def _parse_args(argv: Optional[Sequence[str]]) -> argparse.Namespace:
     parser.add_argument('--gap', type=float, default=DEFAULT_GAP_M)
     parser.add_argument('--clearance', type=float, default=DEFAULT_CLEARANCE_M)
     parser.add_argument('--home', default='ready')
+    perturb = parser.add_argument_group(
+        '바로잡기 시연', '하강 경로에 일부러 빗나갔다 바로잡는 두 이동을 끼운다 '
+        '(rdfp_ws docs/learning/바로잡기_시연_수집_설계.md). --perturb-prob 를 주면 켜진다')
+    perturb.add_argument('--perturb-prob', type=float, default=None, metavar='P',
+                         help='집기 · 놓기 단계마다 섭동할 확률 (0~1). 생략하면 끈다')
+    perturb.add_argument('--perturb-min-mm', type=float, default=5.0,
+                         help='가로 변위 크기의 하한 (mm)')
+    perturb.add_argument('--perturb-max-mm', type=float, default=35.0,
+                         help='가로 변위 크기의 상한 (mm)')
+    perturb.add_argument('--perturb-yaw-deg', type=float, default=6.0,
+                         help='yaw 섭동의 최대 크기 (°)')
     parser.add_argument('--summary-json', metavar='PATH',
                         help='회차별 결과를 JSON 으로 남긴다 (seed·배치·판정)')
     parser.add_argument('-v', '--verbose', action='store_true',
@@ -258,6 +283,16 @@ def _run(args: argparse.Namespace, progress: TextIO) -> int:
     if args.repeat < 1:
         _fatal('--repeat 은 1 이상이어야 한다')
         return 2
+    perturb = None
+    if args.perturb_prob is not None:
+        try:
+            perturb = PerturbConfig(prob=args.perturb_prob,
+                                    min_offset_m=args.perturb_min_mm / 1000.0,
+                                    max_offset_m=args.perturb_max_mm / 1000.0,
+                                    max_yaw_deg=args.perturb_yaw_deg)
+        except ValueError as exc:
+            _fatal(f'섭동 설정이 잘못됐다: {exc}')
+            return 2
 
     # **세션 변수가 없으면 수집 계층이 안 떠 있는 것이다.** 그대로 돌면 경계만 찍히고
     # 아무것도 저장되지 않으므로 여기서 멈춘다 — 다 돌린 뒤 빈 결과를 보는 것보다 낫다.
@@ -271,7 +306,7 @@ def _run(args: argparse.Namespace, progress: TextIO) -> int:
         results = collect(twin, args.source, args.base, times=args.repeat,
                           task_label=args.task_label, scene=args.scene, seed=args.seed,
                           clearance_m=args.clearance, gap_m=args.gap, home=args.home,
-                          progress=progress)
+                          progress=progress, perturb=perturb)
     except TwinError as exc:
         # 503 이면 백엔드 부재다 — 세션 연산은 session_control_node(rdfp_collect)가 없을 때다.
         _fatal(f'거절됨: {exc}')

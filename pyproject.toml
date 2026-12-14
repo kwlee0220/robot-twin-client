@@ -21,6 +21,9 @@ robot-twin-collect = "robot_twin_client.collect:main"
 # 펑션베이 peg-in-hole 을 학습 데이터 에피소드로 모은다 — `peg_in_hole` 을 경계로 감싸고 매 회
 # `reset_scene peg_layout` 으로 배치를 바꾼다. 담는 쪽(`run_collect_functionbay.sh`)이 따로 떠 있어야 한다.
 robot-twin-collect-peg = "robot_twin_client.collect_peg:main"
+# 학습된 쌓기 정책을 평가한다 — 트윈의 `set_policy_active` 로 추론 노드(P1)를 켜고 끄며 성공률을 낸다.
+# 추론 노드(P1) · 어댑터(P2)가 따로 떠 있어야 한다. ROS 의존은 없다.
+robot-twin-eval = "robot_twin_client.evaluate:main"
 # MCP 서버. `mcp` extra 를 설치해야 동작한다 (`uv sync --extra mcp`).
 robot-twin-mcp = "robot_twin_client.mcp_server:main"
 

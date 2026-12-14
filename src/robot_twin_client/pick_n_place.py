@@ -27,7 +27,7 @@ launch 가 기본으로 띄우므로 제어 스택(`robot_control panda_mock`)�
 
 from __future__ import annotations
 
-from typing import Optional, Sequence
+from typing import Callable, Optional, Sequence
 
 import argparse
 import urllib.error
@@ -38,8 +38,10 @@ from .client import (DEFAULT_BASE_URL, OperationFailed, RobotTwinClient, TwinErr
 # (`from robot_twin_client.pick_n_place import grasp_pose_of`)가 계속 되도록 여기서 다시 내보낸다.
 from .geometry import (DOWN, above_of, center_of, down_with_yaw, grasp_pose_of, grasp_yaw_of,
                        orientation_of, rotated_about_base_z, yaw_of)
-from .ops import move_linear_verified, move_to_named_target_verified, set_gripper
+from .ops import (move_linear_verified, move_to_named_target_verified, set_gripper,
+                  wait_until_joints_still)
 from .panda_hand import TCP_OFFSET_M, tcp_from_arm_pose, to_arm_command
+from .perturb import EpisodePerturbation, StagePlan
 
 
 # **도달 판정 전에 정착을 기다린다.** `move_linear` 의 반환은 도달을 뜻하지 않는다 —
@@ -72,8 +74,43 @@ def _move(twin: RobotTwinClient, pose: dict, what: str) -> Optional[str]:
     return None if check['reached'] else what + motion_detail(check)
 
 
+def detour_failure(twin: RobotTwinClient, plan: StagePlan,
+                   perturbation: EpisodePerturbation) -> Optional[str]:
+    """섭동 전 하강(D) · 섭동 이동(P) · 바로잡기 이동(C)을 차례로 한다. 성공이면 `None`, 아니면
+    멈춘 단계와 이유.
+
+    D 는 바른 xy · yaw 로 내려가는 깨끗한 동작이라 가리지 않는다 — D 가 실패해도 가릴 연산을
+    아직 보내지 않았으므로 기록은 완결이다. P 의 ``operation_id`` 를 ``perturbation`` 에 넘겨 학습 레이블에서 가리게 한다. **식별자를
+    못 얻으면 실패로 끝낸다** — 가릴 연산을 지목할 수 없는 에피소드는 섭동 동작이 그대로
+    학습되므로 데이터로 쓸 수 없다. P 나 C 가 도달하지 못해도 기록을 미완으로 표시한다
+    (export 가 그 에피소드를 뺀다). 설계: rdfp_ws docs/learning/바로잡기_시연_수집_설계.md §3.3.
+    """
+    if plan.d_pose is not None:
+        check = move_linear_verified(twin, to_arm_command(plan.d_pose), settle_sec=SETTLE_SEC)
+        if not check['reached']:
+            return '섭동 전 하강 실패' + motion_detail(check)
+
+    perturbation.in_detour = True
+    check = move_linear_verified(twin, to_arm_command(plan.p_pose), settle_sec=SETTLE_SEC)
+    outputs = (check.get('result') or {}).get('outputs') or {}
+    known = perturbation.mask(outputs.get('operation_id'))
+    if not check['reached']:
+        perturbation.complete = False
+        return '섭동 이동 실패' + motion_detail(check)
+    if not known:
+        return '섭동 이동의 operation_id 를 얻지 못했다 — 학습 레이블에서 가릴 수 없다'
+
+    check = move_linear_verified(twin, to_arm_command(plan.c_pose), settle_sec=SETTLE_SEC)
+    if not check['reached']:
+        perturbation.complete = False
+        return '바로잡기 이동 실패' + motion_detail(check)
+    perturbation.in_detour = False
+    return None
+
+
 def pick_failure(twin: RobotTwinClient, above: dict, grasp: dict, *,
-                 require_grasp: bool = True) -> Optional[str]:
+                 require_grasp: bool = True,
+                 detour: Optional[tuple] = None) -> Optional[str]:
     """접근 → 하강 → 파지 → 상승. 성공이면 `None`, 아니면 **멈춘 단계와 이유**를 돌려준다.
 
     이유는 수집이 에피소드 metadata 의 `error` 로 남긴다 — bag · DB 에서 실패를 가려 볼 수 있게.
@@ -91,7 +128,11 @@ def pick_failure(twin: RobotTwinClient, above: dict, grasp: dict, *,
         return '그리퍼를 열지 못했다'
 
     # 접근 지점까지도 직선으로 간다 — 트윈은 자유 계획 연산(move_to_pose)을 두지 않는다.
-    failure = _move(twin, above, '접근 실패') or _move(twin, grasp, '하강 실패')
+    # 바로잡기 시연이면 접근과 하강 사이에 섭동(P) · 바로잡기(C)를 끼운다 (`detour`).
+    failure = _move(twin, above, '접근 실패')
+    if not failure and detour is not None:
+        failure = detour_failure(twin, *detour)
+    failure = failure or _move(twin, grasp, '하강 실패')
     if failure:
         return failure
 
@@ -103,6 +144,10 @@ def pick_failure(twin: RobotTwinClient, above: dict, grasp: dict, *,
             return '아무것도 잡지 못했다' + (f' (폭 {width * 1000:.1f} mm)' if isinstance(width, (int, float)) else '')
         print('경고: 파지되지 않았지만 계속한다 (--allow-empty-grasp)')
 
+    # 무는 동안 손목이 돌아가는데(Isaac, 약 0.3 s) `at_goal` 은 그보다 먼저 선다. 그 사이에
+    # 상승을 계획하면 MoveIt 이 시작점 어긋남(0.01 rad 초과)으로 거부한다 — 멈춘 뒤 올린다.
+    if wait_until_joints_still(twin) is None:
+        return '파지 후 팔이 멈추지 않았다 (joint_states 정착 확인 실패)'
     return _move(twin, above, '파지 후 상승 실패')
 
 
@@ -115,7 +160,9 @@ def pick(twin: RobotTwinClient, above: dict, grasp: dict, *,
     return failure is None
 
 
-def place_failure(twin: RobotTwinClient, above: dict, target: dict) -> Optional[str]:
+def place_failure(twin: RobotTwinClient, above: dict, target: dict, *,
+                  detour: Optional[tuple] = None,
+                  retarget: Optional[Callable[[], dict]] = None) -> Optional[str]:
     """접근 → 하강 → 놓기 → 상승. 성공이면 `None`, 아니면 멈춘 단계와 이유.
 
     물체를 쥔 상태에서 시작한다. **대기 자세 복귀는 하지 않는다.** 복귀는 놓기가 아니라
@@ -123,7 +170,13 @@ def place_failure(twin: RobotTwinClient, above: dict, target: dict) -> Optional[
     여부가 갈린다. 복귀까지 원하면 `return_home` 을 이어서 부른다.
     """
     # pick 이 끝난 지점과 여기 above 는 높이가 같다 — 직선으로 이어도 바닥을 스치지 않는다.
-    failure = _move(twin, above, '놓을 자리 접근 실패') or _move(twin, target, '하강 실패')
+    failure = _move(twin, above, '놓을 자리 접근 실패')
+    if not failure and detour is not None:
+        failure = detour_failure(twin, *detour)
+        # 쥔 채 흔들었으니 물린 위치가 바뀌었을 수 있다 — 다시 재서 놓을 목표를 고친다.
+        if not failure and retarget is not None:
+            target = retarget()
+    failure = failure or _move(twin, target, '하강 실패')
     if failure:
         return failure
 

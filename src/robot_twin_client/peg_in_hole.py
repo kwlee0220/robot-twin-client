@@ -84,6 +84,30 @@ ALIGN_MARGIN = 0.4
 # 다음 목표를 만들어 **삽입이 실패하고 peg 이 그리퍼 안에서 26° 기울었다** (2026-09-11).
 SETTLE_SEC = 15.0
 
+# 쥔 peg 을 들어올리는 속도 배율. **흔들림의 크기를 이 값이 정한다** — 그리퍼 안의 peg 은
+# 들어올린 뒤 주기 약 1.8 초로 흔들리고 **감쇠하지 않아서**(20 초 동안 폭이 그대로),
+# 들어올릴 때 들어간 만큼이 그대로 남는다. 실측(2026-12-09, `MMR-Build_261209` t1, 바닥
+# 끝 x 폭): 0.03 → 0.03 mm, 0.12 → 0.21 mm, 0.30 → 0.43 mm. 0.06 은 들어올림 시간을
+# 약 4 초 늘리는 대신 흔들림을 0.12 의 절반 아래로 둔다.
+LIFT_VELOCITY_SCALING = 0.06
+
+# peg 을 **쥐고 옮기는** 이송 속도 배율 — 정렬 보정 이동도 이 값이다. 들어올림처럼 이송도
+# 감쇠하지 않는 흔들림을 넣으므로 다른 이동(0.15)보다 낮춘다(2026-12-09 요청).
+TRAVERSE_VELOCITY_SCALING = 0.10
+
+# peg 을 놓은 뒤 **빈 그리퍼**를 들어올리는 속도 배율. 쥔 것이 없어 흔들림이 문제 되지
+# 않으므로 다른 이동(0.15)보다 70 % 빠르게 둔다(2026-12-09 요청).
+RETREAT_VELOCITY_SCALING = 0.255
+
+# peg 이 멎었는지는 **창 평균으로** 본다 — 흔들림이 감쇠하지 않으므로 표본 하나하나가
+# 멈추기를 기다리면 끝나지 않는다(2026-12-07 수집에서 매번 상한 10 초를 채웠다).
+# 창은 흔들림 한 주기(1.4~1.8 s)보다 길게 두어 평균이 위상과 무관하게 한다. 지금 창과
+# `PEG_STILL_SHIFT_SEC` 앞 창의 평균이 `PEG_STILL_TOL_M` 안이면 멎은 것이다 — 흔들림은
+# 평균을 거의 안 바꾸고 돌아앉음 · 미끄러짐 같은 이동은 바꾼다.
+PEG_SWAY_WINDOW_SEC = 2.0
+PEG_STILL_SHIFT_SEC = 0.5
+PEG_STILL_TOL_M = 0.0001
+
 # 개폐축(손가락 둘을 잇는 축)의 방향, base 의 +x 에서 잰 각.
 #
 # **`grasp_center` 기준이다** — 트윈의 `move_linear` 이 기본으로 그 프레임을 쓰고,
@@ -265,36 +289,51 @@ def _tcp(twin: RobotTwinClient) -> dict:
     return _read(twin, 'ee_pose')['pose']['position']
 
 
+def _window_mean(samples: list, t0: float, t1: float) -> tuple:
+    """`[t0, t1]` 안 표본의 바닥 끝 평균. 표본은 `(시각, (x, y, z))` 다."""
+    inside = [b for t, b in samples if t0 <= t <= t1] or [samples[-1][1]]
+    return tuple(sum(b[i] for b in inside) / len(inside) for i in range(3))
+
+
 def wait_until_peg_still(twin: RobotTwinClient, *, timeout_sec: float = 10.0,
-                         tol_m: float = 0.0002, quiet_sec: float = 0.6,
-                         poll_sec: float = 0.3) -> dict:
-    """peg 이 **그리퍼 안에서** 멎을 때까지 기다리고 마지막 관측을 돌려준다.
+                         window_sec: float = PEG_SWAY_WINDOW_SEC,
+                         shift_sec: float = PEG_STILL_SHIFT_SEC,
+                         tol_m: float = PEG_STILL_TOL_M, poll_sec: float = 0.1) -> dict:
+    """peg 이 **그리퍼 안에서** 멎을 때까지 기다리고, 마지막 관측에 창 평균을 붙여 돌려준다.
 
     `ops.wait_until_still` 은 팔(`ee_pose`)만 본다. **팔이 섰다고 peg 이 선 것은
-    아니다** — 손끝 위쪽 15 mm 만 물린 채 35 mm 가 매달려 있어 옆으로 100 mm 옮기면
-    한동안 흔들린다. 그 흔들리는 중에 바닥 위치를 재면 정렬이 그만큼 틀어진다.
+    아니다** — 손끝 위쪽 15 mm 만 물린 채 35 mm 가 매달려 있어 그리퍼 안에서 흔들린다.
 
-    못 멎어도 마지막 관측을 준다 — 여기서는 판정이 아니라 **타이밍**이 목적이고,
-    정렬 오차는 뒤의 되먹임이 다시 본다.
+    ⚠️ **그 흔들림은 감쇠하지 않는다** (2026-12-09 실측 — 20 초 동안 폭이 그대로, 주기
+    약 1.8 초). 그래서 표본 사이 이동이 작아지기를 기다리면 상한까지 가고, 상한에서
+    돌려준 **표본 하나는 흔들림의 아무 위상**이라 바닥 위치가 폭의 절반만큼 틀린다.
+    대신 한 주기보다 긴 창의 평균을 쓴다 — 평균이 더 안 움직이면 멎은 것으로 보고,
+    정렬은 그 평균(흔들림의 중심)으로 한다. 최소 대기는 `window_sec + shift_sec` 이다.
+
+    돌려주는 사전은 마지막 `scene_objects` 의 peg 에 다음을 더한 것이다:
+
+    - ``bottom_mean`` — 최근 창의 바닥 끝 평균 `(x, y, z)`. **정렬은 이 값으로 한다.**
+    - ``sway_m`` — 같은 창의 바닥 끝 x·y 최대 폭.
+    - ``settled`` — 상한 안에 평균이 멎었는가. 못 멎어도 돌려준다 — 여기서는 판정이
+      아니라 **타이밍**이 목적이고, 정렬 오차는 뒤의 되먹임이 다시 본다.
     """
     deadline = time.monotonic() + timeout_sec
-    previous = None
-    still_since = None
-    obj = _read_scene(twin)
-    while time.monotonic() < deadline:
+    samples: list = []
+    while True:
         obj = _read_scene(twin)
-        b = bottom_of(obj)
-        if previous is not None:
-            moved = max(abs(b[i] - previous[i]) for i in range(3))
-            if moved <= tol_m:
-                still_since = still_since or time.monotonic()
-                if time.monotonic() - still_since >= quiet_sec:
-                    return obj
-            else:
-                still_since = None
-        previous = b
+        now = time.monotonic()
+        samples.append((now, bottom_of(obj)))
+        settled = False
+        if now - samples[0][0] >= window_sec + shift_sec:
+            current = _window_mean(samples, now - window_sec, now)
+            earlier = _window_mean(samples, now - window_sec - shift_sec, now - shift_sec)
+            settled = max(abs(c - e) for c, e in zip(current, earlier)) <= tol_m
+        if settled or now >= deadline:
+            window = [b for t, b in samples if t >= now - window_sec]
+            sway = max(max(b[i] for b in window) - min(b[i] for b in window) for i in (0, 1))
+            return dict(obj, bottom_mean=_window_mean(samples, now - window_sec, now),
+                        sway_m=sway, settled=settled)
         time.sleep(poll_sec)
-    return obj
 
 
 def where_is_peg(twin: RobotTwinClient) -> tuple:
@@ -443,21 +482,21 @@ def _align_bottom_over(twin: RobotTwinClient, entry: dict, clearance: Optional[f
     error = float('inf')
     for attempt in range(ALIGN_PASSES):
         held = wait_until_peg_still(twin)
-        bottom = bottom_of(held)
+        bottom = held['bottom_mean']
         tcp = _tcp(twin)
         # 되먹임: 지금 tcp 에서 바닥이 얼마나 빗나갔는지만큼 목표를 옮긴다.
         aim_x = tcp['x'] + (entry['x'] - bottom[0])
         aim_y = tcp['y'] + (entry['y'] - bottom[1])
-        _go(twin, aim_x, aim_y, travel_z, velocity_scaling=0.15)
+        _go(twin, aim_x, aim_y, travel_z, velocity_scaling=TRAVERSE_VELOCITY_SCALING)
 
         held = wait_until_peg_still(twin)
-        bottom = bottom_of(held)
+        bottom = held['bottom_mean']
         moved = math.hypot(bottom[0] - entry['x'], bottom[1] - entry['y'])
         if verbose:
             print(f'  정렬 {attempt + 1}회  peg 바닥 오차 '
                   f'({(bottom[0] - entry["x"]) * 1000:+.2f}, '
                   f'{(bottom[1] - entry["y"]) * 1000:+.2f}) mm = {moved * 1000:.2f} mm, '
-                  f'기울기 {tilt_deg(held):.2f}°')
+                  f'기울기 {tilt_deg(held):.2f}°, 흔들림 {held["sway_m"] * 1000:.2f} mm')
         if moved >= error:
             # 더 안 줄어든다. 흔들수록 peg 이 돌아앉으므로 여기서 멈춘다.
             if verbose:
@@ -488,9 +527,11 @@ def place_peg(twin: RobotTwinClient, destination: str, gap: float, *,
     target_z = check_geometry(fixture, gap, half_extent, verbose=verbose)
 
     tcp = _tcp(twin)
-    _go(twin, tcp['x'], tcp['y'], travel_z, velocity_scaling=0.12)
+    _go(twin, tcp['x'], tcp['y'], travel_z, velocity_scaling=LIFT_VELOCITY_SCALING)
 
-    held = wait_until_peg_still(twin)
+    # 멎기는 여기서 기다리지 않는다 — 곧이은 정렬이 재기 전에 기다린다(두 번 기다리면
+    # 그만큼 서 있는다). 여기서는 치수만 읽는다.
+    held = _read_scene(twin)
     clearance = entry_clearance(fixture, held['dimensions'][1])
     if verbose and clearance is not None:
         print(f'  {destination} 반경 여유 {clearance * 1000:.2f} mm '
@@ -531,7 +572,7 @@ def place_peg(twin: RobotTwinClient, destination: str, gap: float, *,
 
     set_gripper(twin, 'open')
     time.sleep(2.5)
-    _go(twin, aim_x, aim_y, APPROACH_Z, velocity_scaling=0.15)
+    _go(twin, aim_x, aim_y, APPROACH_Z, velocity_scaling=RETREAT_VELOCITY_SCALING)
 
     peg = _read_scene(twin)['pose']['position']
     error = {'x': peg['x'] - entry['x'], 'y': peg['y'] - entry['y'],

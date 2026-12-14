@@ -8,7 +8,7 @@ import pytest
 
 from robot_twin_client.geometry import (DOWN, above_of, center_of, grasp_pose_of, grasp_yaw_of,
                                         rotated_about_base_z, yaw_of)
-from robot_twin_client.pick_n_place import pick, place, return_home
+from robot_twin_client.pick_n_place import pick, pick_failure, place, return_home
 
 from conftest import FakeTwin, POSE
 
@@ -353,3 +353,31 @@ def test_motion_detail_formats_what_is_known() -> None:
     assert motion_detail({'reached': False, 'error_m': 0.0076}) == ' (오차 7.6 mm)'
     assert motion_detail({'reached': False, 'reason': 'SETTLE_TIMEOUT'}) == ' (SETTLE_TIMEOUT)'
     assert motion_detail({'reached': False}) == ''
+
+
+class _WristKeepsTurningTwin(FakeTwin):
+    """파지 뒤 손목이 멈추지 않는 트윈 — `joint_states` 의 joint5 가 읽을 때마다 돈다."""
+
+    def read(self, name, *, require_ok=True):
+        if name == 'joint_states':
+            self._joints['panda_joint5'] -= 0.01
+        return super().read(name, require_ok=require_ok)
+
+
+def test_pick_waits_for_the_arm_before_lifting() -> None:
+    twin = FakeTwin(gripper_by_target={'open': OPENED, 'grasp': HELD})
+    reads = []
+    original = twin.read_raw
+    twin.read_raw = lambda name: (reads.append((len(twin.calls), name)), original(name))[1]
+
+    assert pick(twin, above_of(GRASP), GRASP) is True
+    # 관절 정착 확인은 grasp(4번째 호출) 뒤 · 상승(5번째) 전에 한다.
+    assert {n for n, name in reads if name == 'joint_states'} == {4}
+
+
+def test_pick_does_not_lift_while_the_wrist_is_still_turning() -> None:
+    twin = _WristKeepsTurningTwin(gripper_by_target={'open': OPENED, 'grasp': HELD})
+
+    failure = pick_failure(twin, above_of(GRASP), GRASP)
+    assert failure.startswith('파지 후 팔이 멈추지 않았다')
+    assert [op for op, _ in twin.calls][-1] == 'move_gripper_to_target'   # 상승하지 않았다

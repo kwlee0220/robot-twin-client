@@ -28,6 +28,7 @@
 | `robot_twin_client/stack.py` | — | **쌓기.** 물체를 집어 다른 물체 위에 얹는다 — `half_height_of`(타입별 치수 해석) · **`held_offset`**(쥔 뒤 실측 보정) · `await_fresh_scene`(리셋 반영 대기) · `stack` · **`reset_and_stack`** · `verify_stacked`, CLI `main` |
 | `robot_twin_client/peg_in_hole.py` | — | **peg-in-hole.** `pick_peg` · `place_peg` · `move_peg` — 구멍에 꽂고 빼는 절차와 **세 판정**(파지 오프셋 보정 · 기하 사전 확인 · 앉음 확인). CLI `robot-twin-peg` |
 | `robot_twin_client/collect_peg.py` | — | **peg-in-hole 수집.** `move_peg` 를 세션·에피소드 경계로 감싸고 회마다 `reset_scene peg_layout`. CLI `robot-twin-collect-peg` |
+| `robot_twin_client/evaluate.py` | — | **정책 평가.** 학습된 쌓기 정책(ACT 추론 노드)을 트윈 `set_policy_active` 로 켜고 끄며 회차마다 판정한다. CLI `robot-twin-eval` |
 | `robot_twin_client/mcp_server.py` | — | **MCP 서버.** 트윈 카탈로그를 LLM 도구로 노출한다 (아래 참고) |
 
 `ops.py` 가 따로 있는 이유는 **트윈의 `COMPLETED` 가 "도달했다" 는 뜻이 아니기** 때문이다. 직선 이동은 경로 일부만 실행돼도 성공으로 끝나고, 그리퍼는 물체를 물면 목표 폭에 못 미친 채(`reached_goal=False`, `stalled=True`) 끝난다. 판정을 한군데 모아 두고 `pick` / `place` 는 그 결과만 본다.
@@ -247,6 +248,25 @@ if reset_and_stack(twin, 'block_a', 'cylinder_a', scene='two_objects', seed=7):
 stack(twin, 'block_b', 'cylinder_a')
 ```
 
+### 정책 평가 — `robot-twin-eval`
+
+학습된 쌓기 정책을 수집 루프와 같은 틀에서 평가한다 — 팔은 정책이 움직이고 이 스크립트는 트윈으로 정책을 켜고 끄며 결과를 판정한다. **Isaac 트윈(`panda01`) 전용**이고, 트윈에 `set_policy_active` 연산이 있어야 한다. 떠 있어야 하는 것: Isaac 로봇 스택 · 트윈 · 추론 노드(`./scripts/run_act_inference.sh --checkpoint <dir>`) · 어댑터(`ros2 run robot_control joint_target_adapter_node --ros-args -p backend:=panda_isaac`). `teleop_keyboard` 나 다른 팔 연산 클라이언트는 띄우지 않는다.
+
+```bash
+uv run robot-twin-eval --repeat 20 --seed 900000 --exclude-seeds /data/rdfp/collect_summaries/*.json \
+    --checkpoint act_v1 --summary-json eval.json
+```
+
+회차마다 `reset_scene(seed)` → `return_home` → 정책 켜기 → 지켜보기 → 정책 끄기 → 가라앉힌 뒤 판정이다.
+
+- **성공 = 얹혔고(`verify_stacked`) 그리퍼를 놓았다**(`goal == open`). 지켜보는 동안 성공 조건이 `--stable-sec`(1.5 s) 이어지면 일찍 끝내고, 아니면 `--timeout`(60 s) 이나 노드가 스스로 꺼질 때 끝낸다. 판정은 끄고 `--settle-sec`(1.0 s) 뒤에 한다.
+- **켜기는 추론 노드의 배치 규약 대조를 통과해야 된다** — 막 뜬 노드는 카메라 주기를 아직 못 재 거부하므로 15 초까지 다시 시도하고, 그래도 안 되면 평가를 멈춘다.
+- **평가 seed 는 학습에 쓰지 않은 것이어야 한다** — `--exclude-seeds` 에 수집의 `--summary-json` 출력(또는 한 줄에 하나씩 적은 seed 파일)을 주면 건너뛴다. 수집을 나눠 돌렸으면 **파일을 모두** 준다(`--exclude-seeds collect_*.json`) — 하나라도 못 읽으면 평가를 시작하지 않는다.
+- **`--record`** 면 회차를 에피소드로 남긴다. metadata 의 `demonstration_source` 는 `policy` 다. 수집 계층은 **데이터 루트를 따로 줘서** 먼저 띄운다 — `./scripts/run_collect_isaac.sh --data-root /data/rdfp_eval/<날짜> --recordings-dir /data/rdfp_eval/<날짜>/recordings`(rdfp_ws). 적재해도 학습 export 는 `policy` 출처를 이름으로 적지 않으면 빼므로 섞이지 않는다. 절차 전체: rdfp_ws `docs/learning/추론기_배치_스택_구성.md` §8.1 「평가 녹화」.
+- 판정되지 않은 회차가 있으면 종료 코드 1.
+
+설계: rdfp_ws `docs/learning/추론기_배치_스택_구성.md` §8.
+
 ## MCP 서버
 
 설치·등록·문제 해결과 도구 결과 계약은 [로봇 트윈 MCP 서버 설계 및 운영 가이드](docs/로봇_트윈_MCP_서버_설계_및_운영_가이드.md)에 정리되어 있다.
@@ -406,6 +426,7 @@ Claude Code 에서는 `/mcp` 에 보이면 된다. peg 작업은 `peg_in_hole` �
 | **검증 래퍼로 교체** | `move_linear`, `move_to_named_target` | 트윈의 `COMPLETED` 는 도달을 보장하지 않는다. raw 를 노출하면 에이전트가 거짓 성공 위에 다음 동작을 쌓는다 |
 | **감춤** | `move_to_pose`, `move_gripper` | 트윈이 두지 않는 연산이다. 선언만 해 두던 옛 트윈 설정에서도 감춘다 |
 | **감춤** | `start_session`, `start_episode` | 여는 경로를 `begin_task` 하나로 좁혀 짝을 보장한다. 닫는 `stop_*` 은 복구 수단으로 남긴다 |
+| **감춤** | `set_policy_active` | 정책(추론 노드)을 켜면 팔을 정책이 몬다 — 에이전트의 팔 연산과 같은 컨트롤러를 두고 싸운다. 켜고 끄는 것은 `robot-twin-eval` 몫이다 |
 | **추가** | 상태 읽기 · 기하 계산 · 작업 경계 | 카탈로그에 없는 것들 |
 
 ### 추가 도구
@@ -467,13 +488,14 @@ Java 라이브러리 [`mdt-robot-client`](../../mdt/mdt-robot-client/README.md)�
 | `ops.move_to_named_target_verified()` | `MoveToNamedTarget` | Java에도 `Ops.moveToNamedTargetVerified()`가 있다. |
 | `twin.run('move_to_joints', …)` | `MoveToJoints` | Python에는 전용 함수가 없다. |
 | `ops.set_gripper()` | `MoveGripperToNamedTarget` | Java는 `at_goal`만 판정에 사용한다. |
+| `ops.wait_until_joints_still()` | `WaitUntilJointsStill` | 판정 기준(`joint_states` 팔 관절 2 mrad, 0.2초, 손가락 제외)이 같다. |
 | `ops.wait_until_still()` | `WaitUntilArmStill` | 판정 기준(`ee_pose` 0.2 mm, 0.6초)이 같다. Java는 결과를 `Result`의 `pose()`, `summary()`로 제공한다. |
 | `stack.reset_scene()` | `ResetScene` | Python은 재배치 뒤 항상 `await_fresh_scene()`을 호출한다. Java의 갱신 관측은 선택 사항(`observation()`)이다. |
 | `stack.await_fresh_scene()` | `WaitForFreshVariable` | Python은 `scene_objects`만 보며 시각이 없으면 바로 `True`를 반환한다. Java는 대상 변수를 지정하고, `quality=OK`를 요구하며, 시각 역행 시 구간을 다시 시작하고, 시각이 없으면 실패로 판정한다. |
 | `stack.held_offset()` | `MeasureObjectOffset` | **부호가 반대다.** Python은 `TCP − 물체 중심`, Java는 `물체 중심 − TCP`다. Java의 Z 성분은 peg 코드의 gap과 같은 부호다. |
-| `peg_in_hole.wait_until_peg_still()` | `WaitUntilObjectStill` | Python은 peg 바닥점만 보고, 멎지 않아도 마지막 관측을 반환한다. Java는 지정한 물체의 위치와 회전을 보고 `goalReached()`로 판정한다. |
+| `peg_in_hole.wait_until_peg_still()` | `WaitUntilObjectStill` | Python은 peg 바닥점의 2 s 창 평균이 멎었는지 보고(흔들림이 감쇠하지 않는다), 그 평균을 `bottom_mean` 으로 붙여 반환한다. 멎지 않아도 반환한다. Java는 지정한 물체의 위치와 회전을 보고 `goalReached()`로 판정한다. |
 | `pick_n_place.pick()`의 열기 → 접근 → 하강 → 파지 | `Grasp` | 파지 판정에 Python은 `stalled`, Java는 `at_goal`을 사용한다. |
-| `pick_n_place.pick()` 전체 | `Pick` | Java는 들어 올린 뒤 물체가 함께 올라왔는지 장면 관측으로 확인하는 `HoldCheck`를 제공한다. `require_grasp=False`에 해당하는 옵션은 없다. |
+| `pick_n_place.pick()` 전체 | `Pick` | 파지 뒤 상승 전에 팔 관절이 멈추기를 기다린다(Python `ops.wait_until_joints_still()`, Java `SETTLE` 단계의 `WaitUntilJointsStill`, 기준 같음: 2 mrad · 0.2초 · 상한 3초). Java는 들어 올린 뒤 물체가 함께 올라왔는지 장면 관측으로 확인하는 `HoldCheck`를 제공한다. `require_grasp=False`에 해당하는 옵션은 없다. |
 | `pick_n_place.place()` | `Place` | 단계(접근 → 하강 → 열기 → 상승)가 같고, 둘 다 대기 자세로 복귀하지 않는다. |
 | `peg_in_hole._align_bottom_over()` | `AlignHeldObject` | 기본값(3회, 속도 0.15, 위치 허용 5 mm, 이동 정착 15초)이 같다. Python은 정착을 확인하지 못해도 마지막 관측으로 계속하지만, Java는 `STEP_FAILED`로 끝낸다. |
 

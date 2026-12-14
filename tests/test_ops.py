@@ -480,3 +480,69 @@ def test_operation_failed_message_names_the_moveit_cause() -> None:
     assert 'PLANNING_FAILED(GOAL_IN_COLLISION)' in str(exc)
     plain = OperationFailed('move_linear', _failed('EXECUTION_ABORTED'))
     assert plain.moveit_error is None and 'EXECUTION_ABORTED: x' in str(plain)
+
+
+# ----- 관절 정착 대기 (파지 후 상승 전) -----
+
+class _JointSamplesTwin(FakeTwin):
+    """`joint_states` 응답 목록을 순서대로 읽고 이후에는 마지막 캐시를 반복한다."""
+
+    def __init__(self, samples):
+        super().__init__()
+        self.samples = samples
+        self.reads = 0
+
+    def read_raw(self, name):
+        assert name == 'joint_states'
+        sample = self.samples[min(self.reads, len(self.samples) - 1)]
+        self.reads += 1
+        return deepcopy(sample)
+
+
+def _joints(t, *, j5=0.0, finger=0.02, quality='OK'):
+    tick = round(t * 10**9)
+    position = {f'panda_joint{i}': 0.1 * i for i in range(1, 8)}
+    position['panda_joint5'] += j5
+    position.update(panda_finger_joint1=finger, panda_finger_joint2=finger)
+    return {'quality': quality, 'value': {'position': position, 'velocity': {}, 'effort': {}},
+            'received_at': datetime.fromtimestamp(t, timezone.utc).isoformat(),
+            'stamp': {'sec': tick // 10**9, 'nanosec': tick % 10**9}}
+
+
+def test_joints_still_returns_the_last_arm_positions():
+    samples = [_joints(i * 0.05) for i in range(10)]
+    result = ops.wait_until_joints_still(_JointSamplesTwin(samples))
+    assert result is not None
+    assert set(result) == {f'panda_joint{i}' for i in range(1, 8)}   # 손가락은 뺀다
+
+
+def test_joints_still_waits_out_a_rotating_wrist():
+    # 파지 중 손목이 0.3 s 동안 −40 mrad 돌아간 뒤 멈춘다 (Isaac 실측의 모양).
+    samples = [_joints(i * 0.05, j5=-0.04 * min(i * 0.05, 0.3) / 0.3) for i in range(20)]
+    twin = _JointSamplesTwin(samples)
+    result = ops.wait_until_joints_still(twin)
+    assert result['panda_joint5'] == pytest.approx(0.5 - 0.04)
+    assert twin.reads > 6 + 4       # 회전이 끝난 뒤(6번째)에도 quiet 구간만큼 더 읽었다
+
+
+def test_joints_still_ignores_jittering_fingers():
+    samples = [_joints(i * 0.05, finger=0.02 + (0.003 if i % 2 else 0.0)) for i in range(10)]
+    assert ops.wait_until_joints_still(_JointSamplesTwin(samples)) is not None
+
+
+def test_joints_still_gives_up_while_the_arm_keeps_moving():
+    samples = [_joints(i * 0.05, j5=-0.005 * i) for i in range(200)]
+    assert ops.wait_until_joints_still(_JointSamplesTwin(samples), timeout_sec=1.0) is None
+
+
+@pytest.mark.parametrize('kind', ['cached', 'stale', 'nan'])
+def test_joints_still_needs_fresh_valid_samples(kind):
+    samples = [_joints(i * 0.05) for i in range(40)]
+    if kind == 'cached':
+        samples = [samples[0]]
+    for body in samples:
+        if kind == 'stale':
+            body['quality'] = 'STALE'
+        elif kind == 'nan':
+            body['value']['position']['panda_joint3'] = float('nan')
+    assert ops.wait_until_joints_still(_JointSamplesTwin(samples), timeout_sec=1.0) is None

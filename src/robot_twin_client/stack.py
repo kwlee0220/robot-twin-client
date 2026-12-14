@@ -60,6 +60,7 @@ from .client import (DEFAULT_BASE_URL, OperationFailed, RobotTwinClient, TwinErr
 from .ops import set_gripper
 from .geometry import DOWN, center_of, grasp_pose_of
 from .panda_hand import tcp_from_arm_pose
+from .perturb import EpisodePerturbation, Obstacle, footprint_radius
 from .pick_n_place import pick_failure, place_failure, return_home
 
 
@@ -234,7 +235,8 @@ def stack(twin: RobotTwinClient, source_name: str, base_name: str, *,
 
 def stack_failure(twin: RobotTwinClient, source_name: str, base_name: str, *,
                   clearance_m: float = DEFAULT_CLEARANCE_M, gap_m: float = DEFAULT_GAP_M,
-                  require_grasp: bool = True, home: Optional[str] = 'ready') -> Optional[str]:
+                  require_grasp: bool = True, home: Optional[str] = 'ready',
+                  perturbation: Optional[EpisodePerturbation] = None) -> Optional[str]:
     """`stack` 과 같다. 시퀀스를 끝까지 돌면 `None`, 아니면 **멈춘 단계와 이유**를 돌려준다.
 
     이유는 `'집기: 하강 실패 (오차 7.6 mm)'` 꼴이다 — 수집이 에피소드 metadata 의 `error` 로
@@ -262,7 +264,21 @@ def stack_failure(twin: RobotTwinClient, source_name: str, base_name: str, *,
     print(f"{source_name} ({grasp['position']['x']:.3f}, {grasp['position']['y']:.3f}, "
           f"{grasp['position']['z']:.3f}) -> {base_name} 위,  이송 높이 {transit_z:.3f}")
 
-    failure = pick_failure(twin, _at_height(grasp, transit_z), grasp, require_grasp=require_grasp)
+    # **바로잡기 시연** — `perturbation` 이 있으면 하강 경로에 섭동(P) · 바로잡기(C)를 끼운다
+    # (rdfp_ws docs/learning/바로잡기_시연_수집_설계.md). P 의 손끝 높이 하한은 블록 윗면 + 여유,
+    # P 는 받침 물체 발자국 근처로 가지 않는다.
+    detour = None
+    if perturbation is not None:
+        floor_z = (grasp['position']['z'] + half_height_of(source)
+                   + perturbation.config.floor_margin_m)
+        base_center = center_of(base)
+        plan = perturbation.plan('pick', final=grasp, z_above=transit_z, floor_z=floor_z,
+                                 obstacles=[Obstacle(base_center['x'], base_center['y'],
+                                                     footprint_radius(base))])
+        detour = (plan, perturbation) if plan else None
+
+    failure = pick_failure(twin, _at_height(grasp, transit_z), grasp, require_grasp=require_grasp,
+                           detour=detour)
     if failure:
         return f'집기: {failure}'
 
@@ -275,7 +291,23 @@ def stack_failure(twin: RobotTwinClient, source_name: str, base_name: str, *,
     # 쥔 물체가 함께 돌아 물림이 흔들린다.
     target = stack_pose_of(scene_object(twin, base_name), half_height_of(source),
                            offset, gap_m=gap_m, orientation=grasp['orientation'])
-    failure = place_failure(twin, _at_height(target, transit_z), target)
+    detour, retarget = None, None
+    if perturbation is not None:
+        # 쥔 블록의 아랫면이 받침 윗면보다 여유만큼 위 — 놓을 손끝 높이에서 틈(gap)을 뺀 자리가
+        # 아랫면이 받침 윗면에 닿는 높이다.
+        floor_z = target['position']['z'] - gap_m + perturbation.config.floor_margin_m
+        plan = perturbation.plan('place', final=target, z_above=transit_z, floor_z=floor_z)
+        if plan:
+            detour = (plan, perturbation)
+
+            def retarget() -> dict:
+                # 쥔 채 흔들었으니 물린 위치를 다시 잰다 — 미끄러진 만큼 놓을 목표를 고친다.
+                return stack_pose_of(scene_object(twin, base_name), half_height_of(source),
+                                     held_offset(twin, source_name), gap_m=gap_m,
+                                     orientation=grasp['orientation'])
+
+    failure = place_failure(twin, _at_height(target, transit_z), target, detour=detour,
+                            retarget=retarget)
     if failure:
         return f'놓기: {failure}'
 

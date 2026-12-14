@@ -158,7 +158,7 @@ uv run robot-twin-reset --scene two_objects --seed 100
 
 | 함수 | 수행 단계 | 반환값 |
 |---|---|---|
-| `pick(twin, above, grasp, *, require_grasp=True)` | 열기 → 접근 → 하강 → `grasp` → 상승 (`above`·`grasp`는 TCP pose) | 성공 여부(`bool`) |
+| `pick(twin, above, grasp, *, require_grasp=True)` | 열기 → 접근 → 하강 → `grasp` → 팔 관절 정착 대기 → 상승 (`above`·`grasp`는 TCP pose) | 성공 여부(`bool`) |
 | `pick_failure(twin, above, grasp, *, require_grasp=True)` | `pick()`과 동일 | 성공 시 `None`, 실패 시 중단 단계와 사유 문자열 |
 | `place(twin, above, target)` | 접근 → 하강 → 열기 → 상승 (물체를 쥔 상태에서 시작) | 성공 여부(`bool`) |
 | `place_failure(twin, above, target)` | `place()`와 동일 | 성공 시 `None`, 실패 시 중단 단계와 사유 문자열 |
@@ -364,7 +364,7 @@ uv run robot-twin-peg peg_tray_round_16 --no-home
 - **`--dry-run` 범위:** 상태와 목적지 판별까지만 수행하며, 경로·파지·삽입 가능성을 시뮬레이션하지 않는다.
 - **`--no-home` 미지정 시:** 시작과 종료에 `ready` 이동을 요청하지만, `move_peg()`는 해당 복귀의 `reached=False`를 실패 조건으로 삼지 않는다.
 - **`PegInHoleError(holding=True)`:** 자동으로 그리퍼를 열지 않고 실제 파지 상태와 고정물 위치를 확인해야 한다는 표시다. 실제 파지를 다시 측정한 불리언은 아니다. 제공 FunctionBay 씬에서 고정물 밖으로 물체를 잃으면 보통 시뮬레이터 재시작이 필요하다. 제공 트윈 설정에는 `reset_scene`이 없다. `holding=True`는 일부 관측·도달 실패에서도 보수적으로 설정되며, 반대로 `holding=False`나 일반 통신 예외만으로 빈손·안전 상태를 단정해서는 안 된다.
-- **정착 대기의 구분:** 팔 이동의 정착 판정이 `SETTLE_TIMEOUT`이면 접촉 하강에서도 예외를 발생시켜 후속 절차를 중단한다. 반면 `wait_until_peg_still()`은 정렬 전 흔들림 대기 보조 함수로, 시간 초과 시 마지막 관측을 반환하며 이후 정렬·착석 판정이 계속 수행된다.
+- **정착 대기의 구분:** 팔 이동의 정착 판정이 `SETTLE_TIMEOUT`이면 접촉 하강에서도 예외를 발생시켜 후속 절차를 중단한다. 반면 `wait_until_peg_still()`은 정렬 전 흔들림 대기 보조 함수로, 시간 초과 시 마지막 관측을 반환하며 이후 정렬·착석 판정이 계속 수행된다. 쥔 peg 의 흔들림은 감쇠하지 않으므로(주기 약 1.8 s) 표본이 아니라 **2 s 창 평균**이 멎었는지로 판정하고, 정렬은 그 평균(`bottom_mean`, 흔들림의 중심)으로 한다. 흔들림 크기는 들어올림 속도가 정하므로 `LIFT_VELOCITY_SCALING` 은 0.06, 쥔 채 이송(`TRAVERSE_VELOCITY_SCALING`)은 0.10 이다. 놓은 뒤 빈 그리퍼는 `RETREAT_VELOCITY_SCALING` 0.255 로 빠르게 올린다(2026-12-09).
 
 ---
 
@@ -446,6 +446,7 @@ uv run robot-twin-collect --repeat 20 --seed 100 --summary-json out.json
 
 - **기본값:** `source=block_a`, `base=cylinder_a`, `scene=two_objects`, `task_label=stack_block_on_cylinder`, `repeat=1`, `gap=0.004`, `clearance=0.15`, `home=ready`.
 - **시드 선택:** seed를 지정하면 회차마다 1씩 증가하고, 생략하면 매 회 무작위로 생성한다.
+- **바로잡기 시연(섭동):** `--perturb-prob P`(0~1)를 주면 집기 · 놓기 단계마다 확률 P 로, 접근 지점(`above`) 뒤에 바른 xy 그대로 섭동 높이까지 내려가는 하강 D, 그 높이에서 수평으로 일부러 빗나가는 이동 P(`--perturb-min-mm`~`--perturb-max-mm`, 기본 5~35 mm · yaw ±`--perturb-yaw-deg`, 기본 6°), 바른 자리로 돌아오는 이동 C 를 넣는다. 가리는 것은 P 뿐이다. P 의 `operation_id` 를 에피소드 `metadata.perturbation.masked_operations` 에 남기고, export 가 그 구간을 학습에서 가린다. 섭동하지 않은 회차에도 `perturbation` 키를 남기며, P · C 가 실패하면 그 회차는 실패로 닫는다. 생략하면 섭동하지 않는다(트윈은 P 의 id 를 결과에 싣는 버전이어야 한다). 설계: rdfp_ws `docs/learning/바로잡기_시연_수집_설계.md`.
 - **사전 세션 정리:** CLI는 `collect()` 호출 전에 `_close_stale_session()`으로 이전 실행에서 남은 `IN_EPISODE`(failure로 종료)와 `IN_SESSION`을 정리한다. `collect()`를 Python에서 직접 호출할 때는 이 정리가 실행되지 않으며, 다른 작업이 기록 중일 때 수집 CLI를 동시에 실행하면 안 된다.
 
 ### 7.5 결과 기록, 출력 모드, 예외 처리 및 종료 코드

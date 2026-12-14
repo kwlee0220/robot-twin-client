@@ -58,7 +58,10 @@ from .panda_hand import to_arm_command
 # `stop_session` / `stop_episode` 는 감추지 않는다 — 이전 실행이 남긴 세션을 에이전트가
 # 스스로 정리할 수 있어야 한다.
 # move_to_pose · move_gripper 는 지금 트윈이 내지 않지만, 그 둘을 선언만 해 두던 옛 트윈 설정에서도 감춘다.
-_HIDDEN = frozenset({'move_to_pose', 'move_gripper', 'start_session', 'start_episode'})
+# `set_policy_active` 는 학습된 정책에 팔을 넘긴다 — 켜 둔 채 에이전트가 팔 연산을 부르면 같은 컨트롤러를
+# 두고 싸운다. 정책 평가는 `robot-twin-eval` 이 켜고 끄는 순서를 지키며 한다.
+_HIDDEN = frozenset({'move_to_pose', 'move_gripper', 'start_session', 'start_episode',
+                     'set_policy_active'})
 
 # peg 도구는 고정물(구멍 · 트레이)의 위치 · 기하를 `fixtures` 상태 변수에서 읽는다. 그 변수가
 # 없는 트윈에서는 **목록에서 뺀다** — 보이게 두면 에이전트가 부르고, 첫 읽기에서 실패한다.

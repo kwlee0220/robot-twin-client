@@ -139,7 +139,71 @@ def wait_until_still(twin: RobotTwinClient, *, timeout_sec: float = 10.0,
     **`None` 을 마지막 값으로 뭉개지 않는다** — 아직 움직이는 중인 값으로 다음 목표를
     만드는 것이 바로 막으려는 실패라서, 호출자가 그 사실을 알아야 한다.
     """
-    for name, value in (('timeout_sec', timeout_sec), ('tol_m', tol_m),
+    return _wait_still(twin, 'ee_pose', _settle_sample, timeout_sec=timeout_sec, tol=tol_m,
+                       quiet_sec=quiet_sec, poll_sec=poll_sec, tol_name='tol_m')
+
+
+def _joint_sample(body: dict):
+    """`joint_states` 표본에서 팔 관절 위치(이름순)와 수신/원본 시각을 읽는다.
+
+    손가락 관절(`*finger*`)은 뺀다 — 파지 중에는 접촉에서 계속 떨려 정착을 막는데, 확인하려는
+    것은 팔(MoveIt 시작 상태)이다. 값 모양은 트윈 projection `joint_state_map`
+    (`{'position': {이름: 값}, ...}`)이다.
+    """
+    if not isinstance(body, dict) or body.get('quality') != 'OK':
+        return None
+    try:
+        received = datetime.fromisoformat(body['received_at'].replace('Z', '+00:00'))
+        if received.tzinfo is None:
+            return None
+        positions = {name: value for name, value in body['value']['position'].items()
+                     if 'finger' not in name}
+        if not positions:
+            return None
+        coords = tuple(positions[name] for name in sorted(positions))
+        if any(isinstance(v, bool) or not isinstance(v, (int, float))
+               or not math.isfinite(v) for v in coords):
+            return None
+        stamp = body.get('stamp')
+        if stamp is not None:
+            sec, nanosec = stamp['sec'], stamp['nanosec']
+            if type(sec) is not int or type(nanosec) is not int or not 0 <= nanosec < 10**9:
+                return None
+            stamp = sec * 10**9 + nanosec
+        return positions, (tuple(sorted(positions)), coords), received.timestamp(), stamp
+    except (KeyError, TypeError, ValueError, AttributeError, OverflowError):
+        return None
+
+
+def wait_until_joints_still(twin: RobotTwinClient, *, timeout_sec: float = 3.0,
+                            tol_rad: float = 0.002, quiet_sec: float = 0.2,
+                            poll_sec: float = 0.05):
+    """팔 관절(`joint_states`)이 **멈출 때까지** 기다리고 마지막 위치(이름 → rad)를 돌려준다.
+    못 멈추면 `None`.
+
+    파지 직후 상승 전에 부른다. Isaac 에서 그리퍼가 블록을 무는 동안 손목이 0.05~0.3 s 에 걸쳐
+    joint5 약 −40 mrad · joint7 약 +20 mrad 돌아가는데, `at_goal` 은 +0.1 s 에 서서 상승
+    계획이 그 움직임 한가운데서 시작했다. MoveIt 은 계획 시작점을 계획 장면의 상태(수십 ms
+    늦다)에서 잡고 실행 직전 최신 상태와 0.01 rad 까지만 봐주므로, 손목이 아직 돌고 있으면
+    `start point deviates from current robot state` 로 거부한다(2026-12 쌓기 수집 69건 중 6건,
+    전부 joint5). 실측 정착은 1 mrad 기준 0.22~0.25 s 였다.
+
+    `ee_pose` 의 `wait_until_still` 과 같은 규칙으로 표본을 고른다(새 수신 · 원본 시각만,
+    무효 표본이나 시계 역행이면 구간을 새로 시작). 관절 하나라도 구간 시작점에서 `tol_rad`
+    를 넘으면 다시 센다 — 위치만 보는 `ee_pose` 로는 손목 회전이 안 잡힌다.
+    """
+    return _wait_still(twin, 'joint_states', _joint_sample, timeout_sec=timeout_sec,
+                       tol=tol_rad, quiet_sec=quiet_sec, poll_sec=poll_sec, tol_name='tol_rad')
+
+
+def _wait_still(twin, variable: str, sampler, *, timeout_sec: float, tol: float,
+                quiet_sec: float, poll_sec: float, tol_name: str):
+    """`variable` 의 좌표가 `quiet_sec` 동안 기준점의 `tol` 안에 머물 때까지 기다린다.
+
+    `sampler(body)` 는 `(돌려줄 값, 좌표, 수신 시각, 원본 시각)` 또는 `None` 을 낸다. 좌표는
+    튜플이거나 `(이름들, 값들)` 쌍이다 — 쌍이면 이름이 바뀔 때 구간을 새로 시작한다.
+    """
+    for name, value in (('timeout_sec', timeout_sec), (tol_name, tol),
                         ('quiet_sec', quiet_sec), ('poll_sec', poll_sec)):
         positive = name in ('quiet_sec', 'poll_sec')
         if not math.isfinite(value) or value < 0 or (positive and value == 0):
@@ -151,14 +215,14 @@ def wait_until_still(twin: RobotTwinClient, *, timeout_sec: float = 10.0,
     last_stamp = None
     still_since = sample_since = None
     while time.monotonic() < deadline:
-        sample = _settle_sample(twin.read_raw('ee_pose'))
+        sample = sampler(twin.read_raw(variable))
         now = time.monotonic()
         if now >= deadline:
             break
         if sample is None:
             anchor = None
         else:
-            pose, xyz, received_at, stamp = sample
+            value, coords, received_at, stamp = sample
             # 같은 캐시는 시간을 쌓거나 정착 성공을 결정하는 표본으로 쓰지 않는다.
             duplicate = (received_at == last_received or
                          (stamp is not None and stamp == last_stamp))
@@ -167,13 +231,22 @@ def wait_until_still(twin: RobotTwinClient, *, timeout_sec: float = 10.0,
                 rewound |= (stamp is not None and last_stamp is not None and stamp < last_stamp)
                 stamp_changed_kind = (stamp is None) != (last_stamp is None)
                 if (anchor is None or rewound or stamp_changed_kind or
-                        max(abs(a - b) for a, b in zip(xyz, anchor)) > tol_m):
-                    anchor, still_since, sample_since = xyz, now, received_at
+                        _moved(coords, anchor, tol)):
+                    anchor, still_since, sample_since = coords, now, received_at
                 elif now - still_since >= quiet_sec and received_at - sample_since >= quiet_sec:
-                    return pose
+                    return value
                 last_received, last_stamp = received_at, stamp
         time.sleep(min(poll_sec, max(0.0, deadline - time.monotonic())))
     return None
+
+
+def _moved(coords, anchor, tol: float) -> bool:
+    """좌표가 기준점에서 `tol` 넘게 벗어났는가. 이름 쌍이 다르면 벗어난 것으로 본다."""
+    if len(coords) == 2 and isinstance(coords[0], tuple) and isinstance(coords[0][0], str):
+        if coords[0] != anchor[0]:
+            return True
+        coords, anchor = coords[1], anchor[1]
+    return max(abs(a - b) for a, b in zip(coords, anchor)) > tol
 
 
 # 트윈이 이동 뒤 정착을 기다려 주는 입력 (트윈 설계서 6.7 "정착 대기").
@@ -369,4 +442,5 @@ def set_gripper(twin: RobotTwinClient, target: str) -> dict:
 
 
 __all__ = ['FAILURE_HINTS', 'MOVEIT_HINTS', 'SETTLE_INPUT', 'failure_why', 'moveit_error_of', 'move_linear_verified',
-           'move_to_named_target_verified', 'set_gripper', 'wait_until_still']
+           'move_to_named_target_verified', 'set_gripper', 'wait_until_joints_still',
+           'wait_until_still']

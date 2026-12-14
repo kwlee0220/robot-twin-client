@@ -86,6 +86,8 @@ class FakeTwin:
         # 마지막 `move_linear` 이 멈춘 자리. **실제 트윈처럼 `ee_pose` 가 이것을 돌려준다** —
         # 정착 대기 뒤의 도달 판정이 이 값을 보므로, 따로 놀면 판정이 엉뚱해진다.
         self._ee_pose: Optional[dict] = None
+        self._joints = {f'panda_joint{i}': 0.1 * i for i in range(1, 8)}
+        self._joints.update(panda_finger_joint1=0.02, panda_finger_joint2=0.02)
 
     def outputs(self, operation: str, inputs: Optional[dict] = None, **kwargs) -> dict:
         """실물 `RobotTwinClient.outputs` 와 **같은 계약** — 실패면 `OperationFailed` 다.
@@ -144,13 +146,16 @@ class FakeTwin:
             return {'state': self._session_state, 'task_label': ''}
         if name == 'ee_pose':
             return self._ee_pose
+        if name == 'joint_states':
+            # 트윈 projection `joint_state_map` 의 모양. 기본은 멈춰 있는 팔이다.
+            return {'position': dict(self._joints), 'velocity': {}, 'effort': {}}
         raise AssertionError(f'unexpected variable: {name}')
 
     # ----- 카탈로그 (MCP 서버가 도구를 자동 생성할 때 쓴다) -----
 
     def read_raw(self, name: str) -> dict:
         body = {'name': name, 'quality': 'OK', 'value': self.read(name)}
-        if name == 'ee_pose':
+        if name in ('ee_pose', 'joint_states'):
             # 위치가 같아도 발행이 계속되면 새 표본이다. 테스트의 가상 시계를 사용한다.
             now = ops.time.monotonic()
             tick = round(now * 10**9)
