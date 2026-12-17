@@ -133,7 +133,7 @@ def test_prompts_reach_the_client_over_the_wire():
 def test_prompt_body_carries_the_two_rules_that_lose_the_object():
     """물체를 잃는 두 경로를 프롬프트가 막아야 한다.
 
-    ① 앉음 확인 전에 그리퍼를 여는 것 — 물체가 씬을 이탈하고 **재시작 외에 복구가 없다**
+    ① 앉음 확인 전에 그리퍼를 여는 것 — 물체가 씬을 이탈하고 **씬을 다시 시작(`reset_scene`)해야만 복구된다**
     ② 쥔 채로 멈춘 뒤 같은 호출을 재시도하는 것 — 원인이 그대로면 결과도 같다
     """
     async def scenario(session: ClientSession):
