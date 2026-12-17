@@ -394,69 +394,15 @@ def test_unknown_destination_is_refused_before_touching_the_robot() -> None:
 # ------------------------- 감쇠하지 않는 흔들림 (2026-12-09 실측에서 나옴)
 
 
-class _SwayingTwin:
-    """peg 이 x 로 `amp_m` 폭(정점 간)을 `period_s` 주기로 끝없이 흔드는 가짜.
-
-    `drift_m_per_s` 를 주면 흔들림 중심이 그만큼 계속 미끄러진다. 시각은 실제
-    `time.monotonic()` 이라 짧은 주기로 축소해 쓴다.
-    """
-
-    def __init__(self, amp_m: float, period_s: float, drift_m_per_s: float = 0.0) -> None:
-        import time
-        self.t0 = time.monotonic()
-        self.amp, self.period, self.drift = amp_m, period_s, drift_m_per_s
-
-    def read_raw(self, name: str) -> dict:
-        import time
-        t = time.monotonic() - self.t0
-        x = 0.5 + self.drift * t + self.amp / 2 * math.sin(2 * math.pi * t / self.period)
-        return {'quality': 'OK', 'value': {'objects': {'peg': peg(x=x)}}}
-
-
-def test_undamped_sway_still_counts_as_still_and_reports_its_centre() -> None:
-    """**흔들림이 감쇠하지 않아도 끝난다** — 표본 사이 이동을 보던 판정은 상한(10 초)을
-    매번 채웠다(2026-12-07 수집, 에피소드마다 20 초). 돌려주는 바닥 위치는 아무 위상의
-    표본이 아니라 **흔들림의 중심**이어야 한다 — 표본 하나면 폭의 절반만큼 틀린다.
-
-    실측 비율을 1/10 시간으로 축소했다: 주기 1.8 → 0.18 s, 창 2.0 → 0.2 s.
-    """
-    import time
-    from robot_twin_client.peg_in_hole import wait_until_peg_still
-
-    twin = _SwayingTwin(amp_m=0.0006, period_s=0.18)
-    began = time.monotonic()
-    held = wait_until_peg_still(twin, timeout_sec=1.0, window_sec=0.2, shift_sec=0.05,
-                                poll_sec=0.005)
-    elapsed = time.monotonic() - began
-
-    assert held['settled'] is True
-    assert elapsed < 0.5
-    bottom_x = held['bottom_mean'][0]
-    assert bottom_x == pytest.approx(0.5, abs=0.00006)
-    assert held['sway_m'] == pytest.approx(0.0006, abs=0.0001)
-
-
-def test_a_drifting_peg_is_not_called_still() -> None:
-    """흔들림이 아니라 **이동**(돌아앉음 · 미끄러짐)은 평균을 바꾸므로 멎은 것으로 안 본다."""
-    from robot_twin_client.peg_in_hole import wait_until_peg_still
-
-    twin = _SwayingTwin(amp_m=0.0002, period_s=0.18, drift_m_per_s=0.004)
-    held = wait_until_peg_still(twin, timeout_sec=0.6, window_sec=0.2, shift_sec=0.05,
-                                poll_sec=0.005)
-
-    assert held['settled'] is False
-    assert 'bottom_mean' in held
-
-
 def test_lift_speed_keeps_the_sway_small() -> None:
     """**들어올림 속도가 흔들림 크기를 정한다** — 감쇠하지 않으므로 넣은 만큼 남는다.
 
     실측(2026-12-09, 바닥 끝 x 폭): 0.03 → 0.03 mm, 0.12 → 0.21 mm, 0.30 → 0.43 mm.
+    정렬은 흔들림을 기다리지 않고 표본 하나로 재므로(2026-12-16) 이 속도가 그 전제다.
     """
-    from robot_twin_client.peg_in_hole import LIFT_VELOCITY_SCALING, PEG_SWAY_WINDOW_SEC
+    from robot_twin_client.peg_in_hole import LIFT_VELOCITY_SCALING
 
     assert LIFT_VELOCITY_SCALING <= 0.06
-    assert PEG_SWAY_WINDOW_SEC > 1.8, '창이 흔들림 한 주기보다 짧으면 평균이 위상을 탄다'
 
 
 def test_empty_gripper_retreats_faster_than_it_carries() -> None:
