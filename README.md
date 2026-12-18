@@ -179,7 +179,10 @@ uv run robot-twin-peg --dry-run       # 판단만 하고 움직이지 않는다
 ```bash
 uv run robot-twin-collect-peg --repeat 20
 uv run robot-twin-collect-peg --repeat 20 --seed 100 -v     # 재현 가능한 20회, 진행 출력
+uv run robot-twin-collect-peg --repeat 50 --seed 4000 --perturb-prob 0.5   # 바로잡기 시연
 ```
+
+- **바로잡기 시연(`--perturb-prob`)** — `robot-twin-collect` 와 같은 옵션 · 같은 기록(`metadata.perturbation`)이다. 집기는 쥐는 높이 바로 위까지 내려가 빗나가되 peg 가 열린 손가락 사이에 남게 개폐축 변위를 24 mm 로 묶고, 놓기는 쥔 peg 바닥이 고정물 위 10 mm 에 남는 높이까지만 내려간 뒤 C 높이에서 다시 정렬한다. 설계: rdfp_ws `docs/learning/바로잡기_시연_수집_설계.md` §9.
 
 - **담는 쪽이 따로 떠 있어야 한다** — 워크스페이스의 `run_collect_functionbay.sh`(수집 계층 + rosbag). 이것은 경계만 찍는다.
 - **실패한 회는 그리퍼를 열지 않는다.** 고정물 밖에서 놓으면 peg 가 떨어지므로 쥔 채로 두고, 다음 회의 `reset_scene` 이 씬을 다시 시작해 복구한다. 그래서 다음 회가 바로 이어진다.
@@ -493,7 +496,7 @@ Java 라이브러리 [`mdt-robot-client`](../../mdt/mdt-robot-client/README.md)�
 | `stack.reset_scene()` | `ResetScene` | Python은 재배치 뒤 항상 `await_fresh_scene()`을 호출한다. Java의 갱신 관측은 선택 사항(`observation()`)이다. |
 | `stack.await_fresh_scene()` | `WaitForFreshVariable` | Python은 `scene_objects`만 보며 시각이 없으면 바로 `True`를 반환한다. Java는 대상 변수를 지정하고, `quality=OK`를 요구하며, 시각 역행 시 구간을 다시 시작하고, 시각이 없으면 실패로 판정한다. |
 | `stack.held_offset()` | `MeasureObjectOffset` | **부호가 반대다.** Python은 `TCP − 물체 중심`, Java는 `물체 중심 − TCP`다. Java의 Z 성분은 peg 코드의 gap과 같은 부호다. |
-| (없음) | `WaitUntilObjectStill` | Python 에는 대응 함수가 없다 — peg 정렬(`_align_bottom_over()`)은 흔들림을 기다리지 않고 그 순간의 바닥점 표본 하나로 잰다(2026-12-16). Java는 지정한 물체의 위치와 회전을 보고 `goalReached()`로 판정한다. |
+| (없음) | `WaitUntilObjectStill` | Python 에는 대응 함수가 없다 — peg 정렬(`_align_bottom_over()`)은 흔들림을 기다리지 않고 바닥점을 흔들림 한 주기(1.85 s) 평균으로 잰다(`_measure_held()`, 2026-12-17). Java는 지정한 물체의 위치와 회전을 보고 `goalReached()`로 판정한다. |
 | `pick_n_place.pick()`의 열기 → 접근 → 하강 → 파지 | `Grasp` | 파지 판정에 Python은 `stalled`, Java는 `at_goal`을 사용한다. |
 | `pick_n_place.pick()` 전체 | `Pick` | 파지 뒤 상승 전에 팔 관절이 멈추기를 기다린다(Python `ops.wait_until_joints_still()`, Java `SETTLE` 단계의 `WaitUntilJointsStill`, 기준 같음: 2 mrad · 0.2초 · 상한 3초). Java는 들어 올린 뒤 물체가 함께 올라왔는지 장면 관측으로 확인하는 `HoldCheck`를 제공한다. `require_grasp=False`에 해당하는 옵션은 없다. |
 | `pick_n_place.place()` | `Place` | 단계(접근 → 하강 → 열기 → 상승)가 같고, 둘 다 대기 자세로 복귀하지 않는다. |

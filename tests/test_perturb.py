@@ -282,3 +282,30 @@ def test_cli_turns_perturbation_on_only_when_asked() -> None:
     assert collect._parse_args([]).perturb_prob is None
     args = collect._parse_args(['--perturb-prob', '1', '--perturb-max-mm', '30'])
     assert args.perturb_prob == 1.0 and args.perturb_max_mm == 30.0
+
+
+def test_accept_skips_directions_without_changing_the_drawn_height() -> None:
+    """호출자 조건(`accept`)은 방향 후보만 거른다 — 같은 seed 의 높이 · 크기는 그대로다."""
+    config = PerturbConfig(prob=1.0)
+    free = EpisodePerturbation.for_episode(config, 5).plan(
+        'pick', final=FINAL, z_above=0.55, floor_z=0.37)
+    seen = []
+
+    def accept(dx: float, dy: float, z_p: float) -> bool:
+        seen.append(z_p)
+        return dy > 0.0
+    bound = EpisodePerturbation.for_episode(config, 5).plan(
+        'pick', final=FINAL, z_above=0.55, floor_z=0.37, accept=accept)
+
+    assert bound is not None and bound.offset_m[1] > 0.0
+    assert bound.z_p == free.z_p and set(seen) == {free.z_p}
+    assert math.hypot(*bound.offset_m) == pytest.approx(math.hypot(*free.offset_m))
+
+
+def test_when_no_direction_is_accepted_the_stage_is_left_clean() -> None:
+    perturbation = EpisodePerturbation.for_episode(PerturbConfig(prob=1.0), 5)
+
+    plan = perturbation.plan('pick', final=FINAL, z_above=0.55, floor_z=0.37,
+                             accept=lambda dx, dy, z: False)
+
+    assert plan is None and 'pick' in perturbation.note

@@ -24,7 +24,7 @@
 
 from __future__ import annotations
 
-from typing import Optional, Sequence
+from typing import Callable, Optional, Sequence
 
 import math
 import random
@@ -144,7 +144,9 @@ class EpisodePerturbation:
         return cls(config=config, seed=seed, draws=draws)
 
     def plan(self, stage: str, *, final: dict, z_above: float, floor_z: float,
-             obstacles: Sequence[Obstacle] = ()) -> Optional[StagePlan]:
+             obstacles: Sequence[Obstacle] = (),
+             accept: Optional[Callable[[float, float, float], bool]] = None
+             ) -> Optional[StagePlan]:
         """``stage`` 의 P · C 목표를 푼다. 섭동하지 않으면 None.
 
         Args:
@@ -152,6 +154,9 @@ class EpisodePerturbation:
             z_above: 접근 지점(이송 높이)의 손끝 z. P 높이의 상한이다.
             floor_z: P · C 의 손끝 높이 하한 — 대상 윗면 + 여유.
             obstacles: P 의 xy 가 들어가면 안 되는 이웃 물체.
+            accept: ``(dx, dy, z_p)`` 를 받아 그 변위를 써도 되는지 답한다 — 이웃 발자국으로
+                나타낼 수 없는 조건(펑션베이 집기: 낮은 P 에서 peg 가 열린 손가락 사이에 남는가)을
+                호출자가 준다. 방향 후보마다 이웃 조건과 함께 본다.
         """
         draw = self.draws[stage]
         if not draw.apply:
@@ -163,19 +168,23 @@ class EpisodePerturbation:
 
         x, y = final['position']['x'], final['position']['y']
         magnitude = cfg.min_offset_m + draw.magnitude * (cfg.max_offset_m - cfg.min_offset_m)
+        # 높이는 방향과 무관하게 먼저 푼다 — `accept` 가 높이에 따라 허용 방향을 바꾼다.
+        z_p = floor_z + draw.height * (z_above - floor_z)
         offset = None
         for u in draw.directions:
             angle = 2.0 * math.pi * u
             dx, dy = magnitude * math.cos(angle), magnitude * math.sin(angle)
-            if all(math.hypot(x + dx - o.x, y + dy - o.y) >= o.radius + cfg.neighbor_margin_m
-                   for o in obstacles):
-                offset = (dx, dy)
-                break
+            if not all(math.hypot(x + dx - o.x, y + dy - o.y) >= o.radius + cfg.neighbor_margin_m
+                       for o in obstacles):
+                continue
+            if accept is not None and not accept(dx, dy, z_p):
+                continue
+            offset = (dx, dy)
+            break
         if offset is None:
-            self.note = f'{stage}: every direction comes too close to a neighbor'
+            self.note = f'{stage}: no direction satisfies the neighbor and caller constraints'
             return None
 
-        z_p = floor_z + draw.height * (z_above - floor_z)
         z_c = z_p - min(cfg.correction_descent_m, z_p - floor_z)
         yaw = yaw_of(final['orientation'])
         psi = (2.0 * draw.yaw - 1.0) * cfg.max_yaw_deg

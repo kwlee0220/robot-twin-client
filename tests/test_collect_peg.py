@@ -11,6 +11,7 @@ import pytest
 from conftest import FakeTwin
 from robot_twin_client import collect_peg
 from robot_twin_client.peg_in_hole import PegInHoleError
+from robot_twin_client.perturb import PERTURBATION_VERSION, PerturbConfig
 
 PLACED = [{'name': 'peg_hole', 'type': 'mesh', 'position': {'x': 0.40, 'y': 0.05, 'z': 0.0}},
           {'name': 'peg_tray', 'type': 'mesh', 'position': {'x': 0.42, 'y': -0.04, 'z': 0.0}},
@@ -25,8 +26,10 @@ def moves(monkeypatch: pytest.MonkeyPatch) -> list:
     calls: list = []
     monkeypatch.setattr(collect_peg, 'reset_scene', lambda twin, scene, seed: PLACED)
 
-    def fake_move(twin, destination, *, go_home, verbose):
+    def fake_move(twin, destination, *, go_home, verbose, perturbation=None):
         calls.append({'destination': destination, 'go_home': go_home})
+        if perturbation is not None:
+            calls[-1]['perturbation'] = perturbation
         return {'destination': destination, 'seated': True, 'error_m': ERROR, 'source': 'peg_tray'}
     monkeypatch.setattr(collect_peg, 'move_peg', fake_move)
     return calls
@@ -67,7 +70,7 @@ def test_a_successful_episode_is_bounded_and_does_not_go_home(moves) -> None:
 
 def test_a_failed_move_still_closes_the_episode_and_keeps_the_grip(moves, monkeypatch) -> None:
     """미착석은 쥔 채로 멈춘다 — 그리퍼를 열면 peg 가 고정물 밖으로 떨어진다."""
-    def stalled(twin, destination, *, go_home, verbose):
+    def stalled(twin, destination, *, go_home, verbose, perturbation=None):
         raise PegInHoleError('alignment stalled', holding=True)
     monkeypatch.setattr(collect_peg, 'move_peg', stalled)
     twin = FakeTwin()
@@ -120,3 +123,36 @@ def test_main_runs_and_reports_missing_episodes_by_exit_code(moves, monkeypatch,
 
     assert collect_peg.main(['--repeat', '2', '--seed', '3', '--summary-json', str(summary)]) == 1
     assert summary.exists()
+
+
+def test_without_perturb_the_episode_carries_no_perturbation_key(moves) -> None:
+    twin = FakeTwin()
+
+    collect_peg.collect(twin, times=1, seed=7)
+
+    assert 'perturbation' not in _stop_inputs(twin)[0]['metadata']
+    assert 'perturbation' not in moves[0]
+
+
+def test_perturb_hands_the_episode_plan_to_the_move_and_records_it(moves) -> None:
+    """섭동하지 않게 뽑혀도 기록은 남는다 — export 가 옛 에피소드와 가를 수 있게."""
+    twin = FakeTwin()
+
+    results = collect_peg.collect(twin, times=2, seed=7, perturb=PerturbConfig(prob=0.0))
+
+    assert [m['perturbation'].seed for m in moves] == [7, 8]
+    for stop, result in zip(_stop_inputs(twin), results):
+        record = stop['metadata']['perturbation']
+        assert record['version'] == PERTURBATION_VERSION
+        assert record['masked_operations'] == [] and record['complete'] is True
+        assert result['perturbation'] == record
+
+
+def test_perturb_options_are_validated_before_the_session_opens(monkeypatch, capsys) -> None:
+    twin = FakeTwin()
+    twin.health = lambda: {'move_group': 'READY', 'variables': {'session_state': 'OK'}}
+    monkeypatch.setattr(collect_peg, 'RobotTwinClient', lambda **kwargs: twin)
+
+    assert collect_peg.main(['--perturb-prob', '1.5']) == 2
+    assert '섭동 설정' in capsys.readouterr().err
+    assert 'start_session' not in _ops(twin)

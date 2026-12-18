@@ -14,10 +14,13 @@ import math
 
 import pytest
 
+from robot_twin_client import peg_in_hole
 from robot_twin_client.peg_in_hole import (
     FINGERTIP_OFFSET, GRASP_YAW, PegInHoleError, check_geometry, covers_xy,
     down_with_yaw, floor_at, grasp_height, other_fixture, tilt_deg, top_z,
     vertical_half_extent)
+from robot_twin_client.perturb import EpisodePerturbation, PerturbConfig
+
 
 def test_contact_descent_still_stops_when_settling_cannot_be_confirmed(monkeypatch):
     from robot_twin_client import peg_in_hole
@@ -310,6 +313,70 @@ def test_alignment_is_bounded() -> None:
     assert 1 <= ALIGN_PASSES <= 4
 
 
+class _SwingingTwin:
+    """쥔 peg 이 **감쇠하지 않고** x 로 흔들리는 가짜 (2026-12-17 t1 실측의 모양).
+
+    바닥 끝 = tcp + 고정 오프셋 + `amp · sin(2π t / period + phase)`. 시간은 `clock` 이 흐른다.
+    """
+
+    def __init__(self, clock, *, amp: float, phase: float, offset=(0.0003, 0.00004),
+                 period: float = 1.85) -> None:
+        self.clock = clock
+        self.amp, self.phase, self.period = amp, phase, period
+        self.offset = offset
+        self.tcp = {'x': 0.49, 'y': 0.01, 'z': 0.15}
+        self.moves = 0
+
+    def go(self, x: float, y: float) -> None:
+        self.tcp = {'x': x, 'y': y, 'z': self.tcp['z']}
+        self.moves += 1
+
+    def read_raw(self, name: str) -> dict:
+        if name == 'ee_pose':
+            return {'quality': 'OK', 'value': {'pose': {'position': dict(self.tcp)}}}
+        swing = self.amp * math.sin(2 * math.pi * self.clock.now / self.period + self.phase)
+        x = self.tcp['x'] + self.offset[0] + swing
+        y = self.tcp['y'] + self.offset[1]
+        return {'quality': 'OK', 'value': {'objects': {'peg': peg(x, y, 0.15 - 0.054)}}}
+
+
+@pytest.mark.parametrize('phase', [0.0, math.pi / 2, math.pi, 3 * math.pi / 2])
+def test_alignment_measures_the_swing_center_not_a_sample(monkeypatch, phase) -> None:
+    """**흔들림은 한 주기 평균으로 잰다** — 위상에 상관없이 한 번에 맞는다.
+
+    2026-12-17 t1 50회: 진폭 0.16~0.35 mm 가 구멍 정렬 기준 0.20 mm 와 같은 크기였고,
+    표본 하나로 재서 9회가 '0.20~0.34 mm 에서 멈췄다' 로 거부됐다(보정마다 x 부호가 뒤집혔다).
+    """
+    from conftest import _FakeClock  # noqa: PLC0415
+    clock = _FakeClock()
+    monkeypatch.setattr(peg_in_hole, 'time', clock)
+    twin = _SwingingTwin(clock, amp=0.00035, phase=phase)
+    monkeypatch.setattr(peg_in_hole, '_go', lambda _t, x, y, z, **kw: twin.go(x, y))
+
+    clearance = peg_in_hole.entry_clearance(HOLE, 0.008)
+    _, _, error = peg_in_hole._align_bottom_over(twin, HOLE['entry_point'], clearance,
+                                                 travel_z=0.15, verbose=False)
+
+    assert error < 0.00005, f'흔들림 중심이 입구에 와야 한다 (남은 오차 {error * 1000:.3f} mm)'
+    assert error < clearance * peg_in_hole.ALIGN_MARGIN
+    assert twin.moves == 1, '한 번에 맞아야 한다 — 표본 하나였다면 위상만큼 빗나간다'
+
+
+def test_one_measurement_spans_one_swing_period(monkeypatch) -> None:
+    """측정 한 번이 주기 하나를 덮는다 — 짧으면 평균에 위상이 남는다."""
+    from conftest import _FakeClock  # noqa: PLC0415
+    clock = _FakeClock()
+    monkeypatch.setattr(peg_in_hole, 'time', clock)
+    twin = _SwingingTwin(clock, amp=0.0003, phase=0.0)
+
+    held = peg_in_hole._measure_held(twin)
+
+    period = peg_in_hole.SWING_PERIOD_SEC
+    assert clock.now == pytest.approx(period, abs=peg_in_hole.SWING_SAMPLE_SEC)
+    assert held['swing'] == pytest.approx(0.0003, rel=0.05)
+    assert held['bottom'][0] - twin.tcp['x'] == pytest.approx(0.0003, abs=0.00002)
+
+
 # ------------------------- 주기적 정지 견디기 (2026-09-11 왕복 반복에서 나옴)
 
 
@@ -420,3 +487,96 @@ def test_carrying_moves_are_slower_than_empty_ones() -> None:
 
     assert TRAVERSE_VELOCITY_SCALING == pytest.approx(0.10)
     assert TRAVERSE_VELOCITY_SCALING < 0.15 < RETREAT_VELOCITY_SCALING
+
+
+# ---------------------------------------------------------------- 바로잡기 시연(섭동)
+
+GRASP_Z = 0.082      # 트레이에 꽂힌 peg 의 쥐는 높이(바닥 0.028 + 손끝 0.044 + 0.010)
+
+
+def _pick_plans(seeds=range(300), **config) -> list:
+    """seed 마다 집기 계획을 푼다 — (계획, peg) 짝. 섭동하지 않게 뽑힌 seed 는 빠진다."""
+    obj = peg(0.45, 0.1, 0.028)
+    plans = []
+    for seed in seeds:
+        perturbation = EpisodePerturbation.for_episode(PerturbConfig(prob=1.0, **config), seed)
+        plan = peg_in_hole.pick_detour_plan(perturbation, obj, GRASP_Z)
+        if plan is not None:
+            plans.append(plan)
+    return plans
+
+
+def test_pick_detour_stays_between_the_approach_and_just_above_the_grasp() -> None:
+    plans = _pick_plans()
+    assert len(plans) > 250
+    floor = GRASP_Z + peg_in_hole.PICK_PERTURB_FLOOR_ABOVE_GRASP
+    for plan in plans:
+        assert floor - 1e-9 <= plan.z_c <= plan.z_p <= peg_in_hole.APPROACH_Z
+        # D · C 는 바른 xy 로, 끝은 그대로 쥐는 자리다.
+        assert plan.c_pose['position']['x'] == pytest.approx(0.45)
+        assert plan.c_pose['position']['y'] == pytest.approx(0.1)
+
+
+def test_a_low_pick_detour_keeps_the_peg_between_the_open_fingers() -> None:
+    """손끝이 peg 윗면 근처까지 내려간 P 는 개폐축(world y) 변위가 패드 사이에 남아야 한다."""
+    peg_top = 0.028 + PEG_HALF
+    limit = (peg_in_hole.GRIPPER_OPEN_HALF_SPAN - 0.008
+             - peg_in_hole.PICK_PERTURB_FINGER_MARGIN)
+    low = [p for p in _pick_plans()
+           if p.z_p - FINGERTIP_OFFSET < peg_top + peg_in_hole.PICK_PERTURB_TOP_CLEARANCE]
+    assert low, 'the seeds should reach the low band'
+    for plan in low:
+        assert abs(plan.offset_m[1]) <= limit + 1e-9
+    # 높은 P 는 제한이 없어 큰 y 변위도 나온다 — 제한이 낮은 P 에만 걸렸는지 본다.
+    high = [p for p in _pick_plans() if p not in low]
+    assert any(abs(p.offset_m[1]) > limit for p in high)
+
+
+def test_place_detour_keeps_the_held_peg_above_every_fixture_top() -> None:
+    gap = -0.054
+    for seed in range(200):
+        perturbation = EpisodePerturbation.for_episode(PerturbConfig(prob=1.0), seed)
+        plan = peg_in_hole.place_detour_plan(perturbation, FIXTURES, 0.5, 0.0,
+                                             peg_in_hole.TRAVEL_Z, gap, PEG_HALF)
+        if plan is None:
+            continue
+        bottom = plan.z_c + gap - PEG_HALF
+        assert bottom >= 0.028 + peg_in_hole.PLACE_PERTURB_BOTTOM_CLEARANCE - 1e-9
+        assert plan.z_p <= peg_in_hole.TRAVEL_Z
+
+
+def _fake_moves(monkeypatch, outputs: dict) -> list:
+    """`_go` · `move_linear_verified` 를 흉내 — 목표만 기록하고 도달했다고 답한다."""
+    sent: list = []
+
+    def fake_verified(twin, pose, **kwargs):
+        sent.append(pose['position'])
+        return {'reached': True, 'result': {'status': 'COMPLETED', 'outputs': outputs}}
+    monkeypatch.setattr(peg_in_hole, 'move_linear_verified', fake_verified)
+    return sent
+
+
+def test_detour_masks_only_the_perturbing_move(monkeypatch) -> None:
+    sent = _fake_moves(monkeypatch, {'operation_id': 'op-p'})
+    perturbation = EpisodePerturbation.for_episode(PerturbConfig(prob=1.0), 3)
+    plan = peg_in_hole.pick_detour_plan(perturbation, peg(0.45, 0.1, 0.028), GRASP_Z)
+
+    peg_in_hole._run_detour(object(), plan, perturbation, velocity_scaling=0.25, holding=False,
+                            verbose=False)
+
+    # D · P · C 세 번 — 가린 것은 P 하나다(가짜가 모두 같은 id 를 내도 P 에서만 넘긴다).
+    assert len(sent) == (3 if plan.d_pose is not None else 2)
+    assert perturbation.masked_operations == ['op-p']
+    assert perturbation.metadata()['complete'] is True
+
+
+def test_a_detour_without_an_operation_id_stops_and_leaves_the_record_incomplete(
+        monkeypatch) -> None:
+    _fake_moves(monkeypatch, {})
+    perturbation = EpisodePerturbation.for_episode(PerturbConfig(prob=1.0), 3)
+    plan = peg_in_hole.pick_detour_plan(perturbation, peg(0.45, 0.1, 0.028), GRASP_Z)
+
+    with pytest.raises(PegInHoleError, match='operation_id'):
+        peg_in_hole._run_detour(object(), plan, perturbation, velocity_scaling=0.25,
+                                holding=False, verbose=False)
+    assert perturbation.metadata()['complete'] is False
