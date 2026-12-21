@@ -42,7 +42,7 @@ from .client import DEFAULT_BASE_URL, OperationFailed, RobotTwinClient
 # `down_with_yaw` 는 기반 층에 있다(예전에는 여기 같은 식의 사본이 있었다). `__all__` 로 다시 내보낸다.
 from .geometry import down_with_yaw
 from .ops import move_linear_verified, move_to_named_target_verified, set_gripper
-from .perturb import EpisodePerturbation, StagePlan
+from .perturb import EpisodePerturbation, GraspOffsetPlan, StagePlan
 
 OBJECT = 'peg'
 
@@ -59,6 +59,10 @@ TRAVEL_Z = 0.150
 # peg 이 앉았다고 볼 높이 허용치. 구멍 깊이가 25 mm 라 3 mm 면 "들어갔다"와
 # "턱에 걸렸다"를 확실히 가른다.
 SEAT_TOL = 0.003
+# 앉았다고 볼 수평 어긋남(m). **높이만으로는 가를 수 없다** — 고정물 밖 탁자에 선 peg 은 목표보다
+# 약 3 mm 낮을 뿐이라 `SEAT_TOL` 안에 들 수 있다(2026-12-20: 105 mm 빗나간 peg 을 성공으로 셌다).
+# 앉은 peg 의 실측 최대가 0.94 mm 다. 앉음을 가르는 값이지 정밀도를 재는 값이 아니다.
+SEAT_LATERAL_TOL = 0.002
 # 쥔 채로 이만큼 밀려 올라가면 어딘가에 닿은 것이다.
 RIDE_LIMIT = 0.004
 # 원기둥이 이보다 기울어져 있으면 서 있는 것으로 보지 않는다.
@@ -91,6 +95,15 @@ SETTLE_SEC = 15.0
 # 끝 x 폭): 0.03 → 0.03 mm, 0.12 → 0.21 mm, 0.30 → 0.43 mm. 0.06 은 들어올림 시간을
 # 약 4 초 늘리는 대신 흔들림을 0.12 의 절반 아래로 둔다.
 LIFT_VELOCITY_SCALING = 0.06
+
+# 정지 없는 시연(`pause_free`)의 들어올림(2026-12-21) — **전체를 이 배율 한 번으로** 올린다. 속도
+# 배율은 궤적 시간을 늘려 구현되므로 가속도가 배율의 **제곱**으로 준다. 0.06 이면 출발할 때마다
+# "거의 제자리" 구간이 생기고, 그것이 학습되어 ACT 정책이 쥔 뒤 들어올리지 못했다. 첫 15 mm 만
+# 0.30 으로 올리던 방식(2026-12-20)은 그 구간을 15 mm 높이로 옮겼을 뿐이다(준정지 1.86 s, 정책은
+# 4~12 mm 들고 멈췄다). 한 번에 올리면 준정지가 0 이다. 흔들림은 커지지만(어긋나게 쥐면 중앙값
+# ±1.9 mm) 정렬이 한 주기를 평균해 삽입은 6/6 이었다(rdfp_ws
+# docs/learning/fb_peg_ACT_정책_진단_이력.md §5.2).
+PAUSE_FREE_LIFT_VELOCITY_SCALING = 0.30
 
 # peg 을 **쥐고 옮기는** 이송 속도 배율 — 정렬 보정 이동도 이 값이다. 들어올림처럼 이송도
 # 감쇠하지 않는 흔들림을 넣으므로 다른 이동(0.15)보다 낮춘다(2026-12-09 요청).
@@ -132,7 +145,7 @@ GRASP_YAW = -math.pi / 2.0
 # ---------------------------------------------------------------- 바로잡기 시연(섭동)
 #
 # Isaac 쌓기 수집과 같은 D · P · C 를 peg 절차에 끼운다(`perturb.py`, 설계 rdfp_ws
-# docs/learning/바로잡기_시연_수집_설계.md). 펑션베이에 따로 두는 것은 **높이 하한**이다.
+# docs/learning/fb_바로잡기_시연_수집_설계.md). 펑션베이에 따로 두는 것은 **높이 하한**이다.
 #
 # 집기: 2026-12-18 평가에서 정책이 쥐는 높이 근처에서 수평으로 15~33 mm 빗나갔는데(접근 높이
 # 0.12 에서는 8~15 mm), 시연은 모두 peg 중심에 정확히 내려가 쥐어(98/98 이 0.0 mm) 빗나간
@@ -150,6 +163,30 @@ PICK_PERTURB_FINGER_MARGIN = 0.007
 PICK_PERTURB_TOP_CLEARANCE = 0.010
 # 놓기: 쥔 peg 의 바닥 끝이 고정물 윗면보다 이만큼 위에 남게 P 높이 하한을 둔다(m).
 PLACE_PERTURB_BOTTOM_CLEARANCE = 0.010
+
+# 어긋난 쥐기(`perturb.py` 머리말): 마지막 하강을 D(중심 위 이 높이까지, 가리지 않는다) ·
+# P(어긋난 쥐는 자리, 가린다) 로 나눈다. D 가 없으면 P 가 접근 높이에서 비스듬히 내려가 가림
+# 구간이 길어지고 바른 하강까지 학습에서 빠진다 — 바로잡기의 D 와 같은 이유다(쥐는 높이 위, m).
+GRASP_OFFSET_PRE_Z = 0.010
+
+# ---------------------------------------------------------------- 정지 없는 시연(`pause_free`)
+#
+# 학습용 시연에서는 **다음 동작의 시각을 관측으로 알 수 없는 정지**를 없앤다(2026-12-18).
+# 하강 끝에서 정착 판정(약 3 s)을 기다린 뒤 닫고, 닫힌 뒤 `sleep 1.5` 와 측정을 거쳐 들어올리던
+# 시연(정지 중앙값 3.23 s · 3.50 s, 148 에피소드)으로 학습한 ACT 정책은 쥐는 높이에서 **닫기를
+# 시작하지 못했다** — 정지 중 화면이 같아 "언제"를 알 수 없고, chunk(2 s)보다 긴 정지에서는
+# 대부분의 프레임이 "2 s 동안 그대로"를 레이블로 받는다. 시연 프레임에서도 쥐는 순간까지
+# `open` 만 냈고, 손가락이 닫힌 것이 보인 뒤에야 `grasp` 를 냈다.
+#
+# 그래서 `pause_free` 면 ① 마지막 하강 · 섭동 이동이 정착을 기다리지 않고(곧바로 다음 동작),
+# ② 쥔 뒤 고정 대기 없이 바로 파지 간격을 재고 들어올린다 — 끊지 않고 빠르게
+# (`PAUSE_FREE_LIFT_VELOCITY_SCALING`; 느린 가속이 남긴 "거의 제자리" 구간까지 없앤다). 닫히는 동안(약 1.2 s 램프)은
+# 손가락이 움직이므로 정지가 아니다. 놓기에서는 ③ 섭동(C) 뒤 재정렬이 먼저 오프셋만 재서
+# 지금 목표로 충분하면 움직이지 않고(예전: 재기 → 0 mm 이동 + 정착 → 재기, 약 7 s),
+# ④ 구멍으로 내린 뒤 정착을 기다리지 않고 곧바로 열며, 앉음은 물러난 뒤 놓인 peg 으로 확인한다
+# (미착석이면 peg 은 이미 놓였다 — 수집은 그 에피소드를 실패로 남기고 다음 회의 씬 초기화가
+# 복구한다). 처음 정렬의 측정(정렬마다 정착 + 흔들림 한 주기)은 트레이 여유(0.50 mm)에 필요해
+# 남긴다.
 
 
 class PegInHoleError(RuntimeError):
@@ -416,13 +453,56 @@ def place_detour_plan(perturbation: EpisodePerturbation, fixtures: dict, aim_x: 
                              floor_z=floor)
 
 
+def _masked_move(twin: RobotTwinClient, pose: dict, perturbation: EpisodePerturbation, *,
+                 velocity_scaling: float, holding: bool, settle: bool) -> None:
+    """가릴 이동(P) 하나 — ``operation_id`` 를 가릴 목록에 넘긴다. 못 얻거나 못 가면 멈춘다."""
+    check = move_linear_verified(twin, pose, tol_m=0.005, velocity_scaling=velocity_scaling,
+                                 settle_sec=SETTLE_SEC if settle else 0.0)
+    outputs = (check.get('result') or {}).get('outputs') or {}
+    known = perturbation.mask(outputs.get('operation_id'))
+    reached = check.get('reached') if settle else True
+    if (check.get('result') or {}).get('status') != 'COMPLETED' or not reached:
+        raise PegInHoleError(f"섭동 이동이 도달하지 못했다 ({check.get('why') or check.get('reason')})",
+                             holding=holding)
+    if not known:
+        raise PegInHoleError('섭동 이동의 operation_id 를 얻지 못했다 — 학습 레이블에서 가릴 수 없다',
+                             holding=holding)
+
+
+def _run_offset_grasp_descent(twin: RobotTwinClient, plan: GraspOffsetPlan,
+                              perturbation: EpisodePerturbation, *, x: float, y: float,
+                              height: float, from_z: float, verbose: bool,
+                              settle: bool = True) -> None:
+    """어긋난 쥐기의 마지막 하강 — D(중심 위 `height + GRASP_OFFSET_PRE_Z`) → P(어긋난 자리).
+
+    D 는 지금 높이(`from_z`)가 D 높이보다 `min_descent_m` 넘게 높을 때만 넣는다 — 바로잡기(C)가
+    이미 그 아래까지 내려왔으면 올라가지 않고 P 가 바로 간다. P 의 높이는 `height − low` 다
+    (손끝 여유 `FINGERTIP_CLEARANCE` 10 mm 에서 `low` 상한 5 mm 를 빼도 고정물 윗면 위다).
+    """
+    dx, dy = plan.offset_m
+    if verbose:
+        print(f'  어긋난 쥐기: d ({dx * 1000:+.1f}, {dy * 1000:+.1f}) mm, '
+              f'{plan.low_m * 1000:.1f} mm 낮게')
+    pre = height + GRASP_OFFSET_PRE_Z
+    if from_z - pre >= perturbation.config.min_descent_m:
+        _go(twin, x, y, pre, velocity_scaling=0.25, settle=settle)
+    perturbation.in_detour = True
+    _masked_move(twin, _pose(x + dx, y + dy, height - plan.low_m), perturbation,
+                 velocity_scaling=0.25, holding=False, settle=settle)
+    perturbation.in_detour = False
+
+
 def _run_detour(twin: RobotTwinClient, plan: StagePlan, perturbation: EpisodePerturbation, *,
-                velocity_scaling: float, holding: bool, verbose: bool) -> None:
+                velocity_scaling: float, holding: bool, verbose: bool,
+                settle: bool = True) -> None:
     """D(가리지 않는 하강) → P(가릴 섭동) → C(바로잡기)를 차례로 한다.
 
     P 의 ``operation_id`` 를 가릴 목록에 넘긴다. **못 얻으면 멈춘다** — 가릴 연산을 지목할 수
     없는 에피소드는 섭동 동작이 그대로 학습되므로 데이터로 쓸 수 없다. P · C 도중 예외로 빠져나가면
     ``in_detour`` 가 True 로 남아 기록이 미완(export 가 그 에피소드를 뺀다)이 된다.
+
+    ``settle`` 을 끄면(정지 없는 시연) 세 이동 모두 정착을 기다리지 않고 도달 판정도 하지 않는다 —
+    P 는 연산이 `COMPLETED` 인지만 본다. 목표가 모두 절대 좌표라 다음 이동이 앞의 잔차를 잇지 않는다.
     """
     if verbose:
         rec = plan.record()
@@ -430,32 +510,29 @@ def _run_detour(twin: RobotTwinClient, plan: StagePlan, perturbation: EpisodePer
               f"z_p {plan.z_p:.4f} → z_c {plan.z_c:.4f}")
     if plan.d_pose is not None:
         d = plan.d_pose['position']
-        _go(twin, d['x'], d['y'], d['z'], velocity_scaling=velocity_scaling)
+        _go(twin, d['x'], d['y'], d['z'], velocity_scaling=velocity_scaling, settle=settle)
 
     perturbation.in_detour = True
-    check = move_linear_verified(twin, plan.p_pose, tol_m=0.005,
-                                 velocity_scaling=velocity_scaling, settle_sec=SETTLE_SEC)
-    outputs = (check.get('result') or {}).get('outputs') or {}
-    known = perturbation.mask(outputs.get('operation_id'))
-    if (check.get('result') or {}).get('status') != 'COMPLETED' or not check.get('reached'):
-        raise PegInHoleError(f"섭동 이동이 도달하지 못했다 ({check.get('why') or check.get('reason')})",
-                             holding=holding)
-    if not known:
-        raise PegInHoleError('섭동 이동의 operation_id 를 얻지 못했다 — 학습 레이블에서 가릴 수 없다',
-                             holding=holding)
+    _masked_move(twin, plan.p_pose, perturbation, velocity_scaling=velocity_scaling,
+                 holding=holding, settle=settle)
 
     c = plan.c_pose['position']
-    _go(twin, c['x'], c['y'], c['z'], velocity_scaling=velocity_scaling)
+    _go(twin, c['x'], c['y'], c['z'], velocity_scaling=velocity_scaling, settle=settle)
     perturbation.in_detour = False
 
 
 def pick_peg(twin: RobotTwinClient, *, verbose: bool = True,
-             perturbation: Optional[EpisodePerturbation] = None) -> float:
+             perturbation: Optional[EpisodePerturbation] = None,
+             pause_free: bool = False) -> float:
     """peg 을 집는다. **파지 간격 `peg − grasp_center`** 를 돌려준다.
 
     그 간격이 뒤따르는 두 판정의 입력이다 — 기하 확인과 앉음 확인 모두 이 값을 쓴다.
 
-    `perturbation` 을 주면 접근과 하강 사이에 D · P · C 를 끼운다(`pick_detour_plan`).
+    `perturbation` 을 주면 접근과 하강 사이에 D · P · C 를 끼운다(`pick_detour_plan`). 어긋난 쥐기가
+    뽑혔으면 마지막 하강을 D · P 로 바꿔 peg 중심에서 비킨 자리에서 쥔다(`_run_offset_grasp_descent`).
+
+    `pause_free` 면 마지막 하강 · 섭동 이동의 정착을 기다리지 않고 곧바로 닫으며, 쥔 뒤 고정
+    대기를 두지 않는다(머리말 "정지 없는 시연"). 접근 오차는 정착 전 값이라 출력하지 않는다.
     """
     obj, fixtures, source = where_is_peg(twin)
     tilt = tilt_deg(obj)
@@ -478,19 +555,27 @@ def pick_peg(twin: RobotTwinClient, *, verbose: bool = True,
     plan = pick_detour_plan(perturbation, obj, height) if perturbation is not None else None
     if plan is not None:
         _run_detour(twin, plan, perturbation, velocity_scaling=0.25, holding=False,
-                    verbose=verbose)
-    _go(twin, p['x'], p['y'], height, velocity_scaling=0.25)
+                    verbose=verbose, settle=not pause_free)
+    offset = perturbation.grasp_offset() if perturbation is not None else None
+    if offset is None:
+        _go(twin, p['x'], p['y'], height, velocity_scaling=0.25, settle=not pause_free)
+    else:
+        _run_offset_grasp_descent(twin, offset, perturbation, x=p['x'], y=p['y'], height=height,
+                                  from_z=plan.z_c if plan is not None else APPROACH_Z,
+                                  verbose=verbose, settle=not pause_free)
 
-    tcp = _tcp(twin)
-    error = math.hypot(tcp['x'] - p['x'], tcp['y'] - p['y'])
-    if verbose:
-        print(f'  접근 오차 수평 {error * 1000:.2f} mm  z {(tcp["z"] - height) * 1000:+.2f} mm')
+    if not pause_free:
+        tcp = _tcp(twin)
+        error = math.hypot(tcp['x'] - p['x'], tcp['y'] - p['y'])
+        if verbose:
+            print(f'  접근 오차 수평 {error * 1000:.2f} mm  z {(tcp["z"] - height) * 1000:+.2f} mm')
 
     result = set_gripper(twin, 'grasp')
     if not result.get('at_goal'):
         raise PegInHoleError(f'파지가 성립하지 않았다 — at_goal={result.get("at_goal")}, '
                              f'stalled={result.get("stalled")}')
-    time.sleep(1.5)
+    if not pause_free:
+        time.sleep(1.5)
 
     held = _read_scene(twin)
     gap = held['pose']['position']['z'] - _tcp(twin)['z']
@@ -537,6 +622,12 @@ def check_geometry(fixture: dict, gap: float, half_extent: float, *,
     return target
 
 
+def _is_seated(peg: dict, entry: dict) -> bool:
+    """peg 중심이 `entry` 의 높이와 수평 자리에 **둘 다** 있는가."""
+    return (abs(peg['z'] - entry['z']) < SEAT_TOL
+            and math.hypot(peg['x'] - entry['x'], peg['y'] - entry['y']) <= SEAT_LATERAL_TOL)
+
+
 def _measure_held(twin: RobotTwinClient) -> dict:
     """쥔 peg 의 바닥 끝을 **흔들림 한 주기(`SWING_PERIOD_SEC`) 평균**으로 잰다.
 
@@ -572,7 +663,8 @@ def _measure_held(twin: RobotTwinClient) -> dict:
 
 
 def _align_bottom_over(twin: RobotTwinClient, entry: dict, clearance: Optional[float], *,
-                       travel_z: float, verbose: bool = True) -> tuple:
+                       travel_z: float, verbose: bool = True,
+                       aim: Optional[tuple] = None) -> tuple:
     """peg **바닥 끝**을 `entry` 위에 올린다. `(목표 x, 목표 y, 남은 오차)`.
 
     한 번에 안 맞는다 — 옆으로 100 mm 옮기면 peg 이 그리퍼 안에서 조금 돌아앉아서,
@@ -583,10 +675,22 @@ def _align_bottom_over(twin: RobotTwinClient, entry: dict, clearance: Optional[f
     그래서 **재고 고치기를 반복한다.** 매번 바닥 끝을 흔들림 한 주기 평균으로 재고
     (`_measure_held`), 그 중심이 입구에 오도록 목표를 옮긴다. 줄지 않으면 더 흔들지 않고
     그대로 돌려준다 — 호출자가 여유와 대조해 판정한다.
+
+    `aim` 은 팔이 이미 향하고 있는 목표 `(x, y)` 다(섭동 C 뒤). 주면 먼저 오프셋만 재서 그 목표가
+    만들 바닥 오차(`aim + 오프셋 − 입구`)가 여유 안이면 **움직이지 않고** 돌려준다. 오프셋은
+    바닥과 tcp 를 같은 순간에 짝지어 재므로 팔이 아직 정착 중이어도 쓸 수 있다.
     """
     aim_x = aim_y = 0.0
     error = float('inf')
     held = _measure_held(twin)
+    if aim is not None and clearance is not None:
+        predicted = math.hypot(aim[0] + held['offset'][0] - entry['x'],
+                               aim[1] + held['offset'][1] - entry['y'])
+        if verbose:
+            print(f'  재정렬 확인  지금 목표의 peg 바닥 오차 {predicted * 1000:.2f} mm '
+                  f'(흔들림 ±{held["swing"] * 1000:.2f} mm, {held["samples"]}표본 평균)')
+        if predicted < clearance * ALIGN_MARGIN:
+            return aim[0], aim[1], predicted
     for attempt in range(ALIGN_PASSES):
         # 되먹임: 바닥 끝 − tcp 오프셋의 평균만큼 tcp 를 입구에서 비켜 놓는다.
         aim_x = entry['x'] - held['offset'][0]
@@ -614,7 +718,8 @@ def _align_bottom_over(twin: RobotTwinClient, entry: dict, clearance: Optional[f
 
 def place_peg(twin: RobotTwinClient, destination: str, gap: float, *,
               travel_z: float = TRAVEL_Z, verbose: bool = True,
-              perturbation: Optional[EpisodePerturbation] = None) -> dict:
+              perturbation: Optional[EpisodePerturbation] = None,
+              pause_free: bool = False) -> dict:
     """쥐고 있는 peg 을 `destination` 에 꽂는다.
 
     `perturbation` 을 주면 정렬을 마친 뒤 D · P · C 를 끼우고, C 높이에서 **다시 정렬한다** —
@@ -622,6 +727,7 @@ def place_peg(twin: RobotTwinClient, destination: str, gap: float, *,
 
     **앉음 확인 전에는 놓지 않는다.** 미착석이면 쥔 채로 `PegInHoleError(holding=True)`
     를 던진다 — 놓으면 시뮬레이터가 물체를 씬 밖으로 튕겨내고 복구가 재시작뿐이다.
+    **`pause_free` 는 예외다** — 정착을 기다리지 않고 놓고 물러난 뒤 확인한다(머리말 ④).
     """
     fixtures = _read_fixtures(twin)
     if destination not in fixtures:
@@ -635,10 +741,11 @@ def place_peg(twin: RobotTwinClient, destination: str, gap: float, *,
     target_z = check_geometry(fixture, gap, half_extent, verbose=verbose)
 
     tcp = _tcp(twin)
+    # 정지 없는 시연은 끊지 않고 빠르게 올린다 — 중간에 "거의 제자리" 구간이 남지 않게.
+    lift_scaling = PAUSE_FREE_LIFT_VELOCITY_SCALING if pause_free else LIFT_VELOCITY_SCALING
     # 들어올림은 정착을 기다리지 않는다 — 곧이은 정렬은 tcp 와 peg 바닥의 **상대** 위치로 목표를
     # 만들고, 정렬 이동은 정착을 기다린 뒤 다시 재므로 아직 움직이는 중에 읽은 값이 남지 않는다.
-    _go(twin, tcp['x'], tcp['y'], travel_z, velocity_scaling=LIFT_VELOCITY_SCALING,
-        settle=False)
+    _go(twin, tcp['x'], tcp['y'], travel_z, velocity_scaling=lift_scaling, settle=False)
 
     # 멎기는 여기서 기다리지 않는다 — 곧이은 정렬이 재기 전에 기다린다(두 번 기다리면
     # 그만큼 서 있는다). 여기서는 치수만 읽는다.
@@ -655,10 +762,12 @@ def place_peg(twin: RobotTwinClient, destination: str, gap: float, *,
         plan = place_detour_plan(perturbation, fixtures, aim_x, aim_y, travel_z, gap,
                                  half_extent)
     if plan is not None:
+        # C 뒤의 재정렬이 정착을 기다린 뒤 재므로, `pause_free` 면 D · P · C 는 정착을 기다리지 않는다.
         _run_detour(twin, plan, perturbation, velocity_scaling=TRAVERSE_VELOCITY_SCALING,
-                    holding=True, verbose=verbose)
-        aim_x, aim_y, error = _align_bottom_over(twin, entry, clearance, travel_z=plan.z_c,
-                                                 verbose=verbose)
+                    holding=True, verbose=verbose, settle=not pause_free)
+        aim_x, aim_y, error = _align_bottom_over(
+            twin, entry, clearance, travel_z=plan.z_c, verbose=verbose,
+            aim=(aim_x, aim_y) if pause_free else None)
     if clearance is not None and error >= clearance * ALIGN_MARGIN:
         raise PegInHoleError(
             f'정렬이 {error * 1000:.2f} mm 에서 멈췄다 — {destination} 의 여유 '
@@ -671,14 +780,17 @@ def place_peg(twin: RobotTwinClient, destination: str, gap: float, *,
             f'이송 중 peg 이 {tilt:.1f}° 기울었다 — 내리지 않는다', holding=True)
 
     began = time.time()
-    _go(twin, aim_x, aim_y, target_z, velocity_scaling=0.08, require_reached=False)
+    _go(twin, aim_x, aim_y, target_z, velocity_scaling=0.08, require_reached=False,
+        settle=not pause_free)
+    if pause_free:
+        return _release_then_check(twin, destination, entry, aim_x, aim_y, verbose=verbose)
     peg, tcp = _read_scene(twin)['pose']['position'], _tcp(twin)
     ride = (peg['z'] - tcp['z']) - gap
     if verbose:
         print(f'  하강 {time.time() - began:.1f}s  grasp_center {tcp["z"]:+.4f} '
               f'(오차 {(tcp["z"] - target_z) * 1000:+.2f} mm)  밀림 {ride * 1000:+.2f} mm')
 
-    seated = abs(peg['z'] - entry['z']) < SEAT_TOL and ride <= RIDE_LIMIT
+    seated = _is_seated(peg, entry) and ride <= RIDE_LIMIT
     if verbose:
         print(f'  앉음 확인 peg z={peg["z"]:+.4f} (목표 {entry["z"]:.4f} '
               f'± {SEAT_TOL * 1000:.0f} mm), 밀림 {ride * 1000:+.2f} mm → '
@@ -686,7 +798,9 @@ def place_peg(twin: RobotTwinClient, destination: str, gap: float, *,
     if not seated:
         raise PegInHoleError(
             f'peg 이 {destination} 에 앉지 않았다 '
-            f'(z={peg["z"]:+.4f}, 목표 {entry["z"]:.4f}, 밀림 {ride * 1000:+.2f} mm).\n'
+            f'(z={peg["z"]:+.4f}, 목표 {entry["z"]:.4f}, 수평 '
+            f'{math.hypot(peg["x"] - entry["x"], peg["y"] - entry["y"]) * 1000:.1f} mm, '
+            f'밀림 {ride * 1000:+.2f} mm).\n'
             '  **쥔 채로 둔다** — 놓으면 시뮬레이터가 물체를 씬 밖으로 튕겨낸다 '
             '(복구는 재시작뿐).', holding=True)
 
@@ -705,12 +819,39 @@ def place_peg(twin: RobotTwinClient, destination: str, gap: float, *,
     return {'destination': destination, 'seated': True, 'error_m': error}
 
 
+def _release_then_check(twin: RobotTwinClient, destination: str, entry: dict,
+                        aim_x: float, aim_y: float, *, verbose: bool) -> dict:
+    """정지 없는 놓기 — 하강이 끝나면 곧바로 열고 물러난 뒤, 놓인 peg 으로 앉음을 확인한다.
+
+    미착석이면 `PegInHoleError(holding=False)` 다 — peg 은 이미 놓였다.
+    """
+    set_gripper(twin, 'open')
+    _go(twin, aim_x, aim_y, APPROACH_Z, velocity_scaling=RETREAT_VELOCITY_SCALING, settle=False)
+    peg = _read_scene(twin)['pose']['position']
+    error = {'x': peg['x'] - entry['x'], 'y': peg['y'] - entry['y'],
+             'z': peg['z'] - entry['z']}
+    seated = _is_seated(peg, entry)
+    if verbose:
+        print(f'  앉음 확인(놓은 뒤) peg z={peg["z"]:+.4f} (목표 {entry["z"]:.4f} '
+              f'± {SEAT_TOL * 1000:.0f} mm) → {"앉음" if seated else "**미착석**"}')
+        print(f'  삽입 오차 ({error["x"] * 1000:+.2f}, {error["y"] * 1000:+.2f}, '
+              f'{error["z"] * 1000:+.2f}) mm')
+    if not seated:
+        raise PegInHoleError(
+            f'peg 이 {destination} 에 앉지 않았다 (z={peg["z"]:+.4f}, 목표 {entry["z"]:.4f}, '
+            f'수평 {math.hypot(error["x"], error["y"]) * 1000:.1f} mm) — '
+            '정지 없는 시연이라 확인 전에 놓았다', holding=False)
+    return {'destination': destination, 'seated': True, 'error_m': error}
+
+
 def move_peg(twin: RobotTwinClient, destination: Optional[str] = None, *,
              go_home: bool = True, verbose: bool = True,
-             perturbation: Optional[EpisodePerturbation] = None) -> dict:
+             perturbation: Optional[EpisodePerturbation] = None,
+             pause_free: bool = False) -> dict:
     """peg 을 집어 `destination` 에 꽂는다. 생략하면 **반대쪽**이다.
 
-    `perturbation` 은 바로잡기 시연 수집(`collect_peg --perturb-prob`)이 넘긴다.
+    `perturbation` 은 바로잡기 시연 수집(`collect_peg --perturb-prob`)이 넘긴다. `pause_free` 는
+    학습용 수집이 켠다(머리말 "정지 없는 시연").
     """
     obj, fixtures, source = where_is_peg(twin)
     if destination is None:
@@ -733,11 +874,12 @@ def move_peg(twin: RobotTwinClient, destination: Optional[str] = None, *,
 
     if verbose:
         print('\n=== 집기 ===')
-    gap = pick_peg(twin, verbose=verbose, perturbation=perturbation)
+    gap = pick_peg(twin, verbose=verbose, perturbation=perturbation, pause_free=pause_free)
 
     if verbose:
         print(f'\n=== 꽂기 → {destination} ===')
-    result = place_peg(twin, destination, gap, verbose=verbose, perturbation=perturbation)
+    result = place_peg(twin, destination, gap, verbose=verbose, perturbation=perturbation,
+                       pause_free=pause_free)
     result['source'] = source
 
     if go_home:

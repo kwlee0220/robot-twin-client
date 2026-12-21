@@ -580,3 +580,234 @@ def test_a_detour_without_an_operation_id_stops_and_leaves_the_record_incomplete
         peg_in_hole._run_detour(object(), plan, perturbation, velocity_scaling=0.25,
                                 holding=False, verbose=False)
     assert perturbation.metadata()['complete'] is False
+
+
+# ---------------------------------------------------------------- 정지 없는 시연
+
+
+def _fake_pick_world(monkeypatch) -> dict:
+    """집기에 필요한 관측 · 이동 · 그리퍼를 흉내 — 이동의 `settle_sec` 와 대기를 기록한다."""
+    log = {'settle': [], 'sleep': [], 'gripper': []}
+    held = peg(0.5, -0.1, 0.028)
+    monkeypatch.setattr(peg_in_hole, '_read_scene', lambda twin, **kw: held)
+    monkeypatch.setattr(peg_in_hole, '_read_fixtures', lambda twin: FIXTURES)
+    monkeypatch.setattr(peg_in_hole, '_tcp', lambda twin: {'x': 0.5, 'y': -0.1, 'z': 0.0826})
+
+    def fake_verified(twin, pose, **kwargs):
+        log['settle'].append(kwargs.get('settle_sec'))
+        return {'reached': True, 'result': {'status': 'COMPLETED', 'outputs': {'operation_id': 'op'}}}
+    monkeypatch.setattr(peg_in_hole, 'move_linear_verified', fake_verified)
+
+    def fake_gripper(twin, target):
+        log['gripper'].append(target)
+        return {'at_goal': True, 'stalled': target == 'grasp'}
+    monkeypatch.setattr(peg_in_hole, 'set_gripper', fake_gripper)
+    monkeypatch.setattr(peg_in_hole.time, 'sleep', lambda sec: log['sleep'].append(sec))
+    return log
+
+
+def test_pause_free_pick_closes_without_waiting_to_settle(monkeypatch) -> None:
+    log = _fake_pick_world(monkeypatch)
+
+    peg_in_hole.pick_peg(object(), verbose=False, pause_free=True)
+
+    # 접근 · 하강 모두 정착을 기다리지 않고, 쥔 뒤 고정 대기도 없다.
+    assert log['settle'] == [0.0, 0.0]
+    assert log['sleep'] == []
+    assert log['gripper'] == ['open', 'grasp']
+
+
+def test_the_default_pick_keeps_its_settle_and_wait(monkeypatch) -> None:
+    """`robot-twin-peg` 의 동작은 그대로다 — 하강 뒤 정착을 확인하고 쥔 뒤 기다린다."""
+    log = _fake_pick_world(monkeypatch)
+
+    peg_in_hole.pick_peg(object(), verbose=False)
+
+    assert log['settle'] == [0.0, peg_in_hole.SETTLE_SEC]
+    assert 1.5 in log['sleep']
+
+
+def test_pause_free_detour_does_not_settle_between_moves(monkeypatch) -> None:
+    log = _fake_pick_world(monkeypatch)
+    perturbation = EpisodePerturbation.for_episode(PerturbConfig(prob=1.0), 3)
+
+    peg_in_hole.pick_peg(object(), verbose=False, perturbation=perturbation, pause_free=True)
+
+    assert perturbation.masked_operations == ['op']
+    assert set(log['settle']) == {0.0}
+
+
+def _fake_offset_pick_world(monkeypatch) -> dict:
+    """어긋난 쥐기 시험용 — 이동 목표와 가린 이동(P)을 기록한다. peg 은 (0.5, -0.1)."""
+    log = _fake_pick_world(monkeypatch)
+    log['go'], log['verified'] = [], []
+
+    def fake_go(twin, x, y, z, **kwargs):
+        log['go'].append((x, y, z))
+        return {}
+    monkeypatch.setattr(peg_in_hole, '_go', fake_go)
+
+    def fake_verified(twin, pose, **kwargs):
+        q = pose['position']
+        log['verified'].append((q['x'], q['y'], q['z']))
+        return {'reached': True, 'result': {'status': 'COMPLETED', 'outputs': {'operation_id': 'op-g'}}}
+    monkeypatch.setattr(peg_in_hole, 'move_linear_verified', fake_verified)
+    return log
+
+
+def test_offset_grasp_descends_over_the_center_then_masks_the_offset_move(monkeypatch) -> None:
+    log = _fake_offset_pick_world(monkeypatch)
+    perturbation = EpisodePerturbation.for_episode(
+        PerturbConfig(prob=0.0, grasp_offset_prob=1.0), 3)
+
+    peg_in_hole.pick_peg(object(), verbose=False, perturbation=perturbation, pause_free=True)
+
+    plan = perturbation.plans['grasp']
+    height = peg_in_hole.grasp_height(peg(0.5, -0.1, 0.028), 0.028)
+    # 접근 → D(중심 위, 쥐는 높이 + 10 mm). 쥐는 자리 하강은 `_go` 로 가지 않는다.
+    assert log['go'][-1] == pytest.approx((0.5, -0.1, height + peg_in_hole.GRASP_OFFSET_PRE_Z))
+    # P 하나만 가린다 — 어긋난 자리, 낮춘 높이.
+    assert log['verified'] == [pytest.approx((0.5 + plan.offset_m[0], -0.1 + plan.offset_m[1],
+                                              height - plan.low_m))]
+    assert perturbation.masked_operations == ['op-g']
+    assert perturbation.metadata()['complete'] is True
+    assert log['gripper'] == ['open', 'grasp']
+
+
+def test_offset_grasp_after_a_low_correction_does_not_climb_back(monkeypatch) -> None:
+    """바로잡기 C 가 이미 D 높이 아래면 D 를 건너뛴다 — 올라가는 이동을 넣지 않는다."""
+    log = _fake_offset_pick_world(monkeypatch)
+    perturbation = EpisodePerturbation.for_episode(
+        PerturbConfig(prob=0.0, grasp_offset_prob=1.0), 3)
+    plan = perturbation.grasp_offset()
+    height = 0.082
+
+    peg_in_hole._run_offset_grasp_descent(object(), plan, perturbation, x=0.5, y=-0.1,
+                                          height=height, from_z=height + 0.005, verbose=False)
+
+    assert log['go'] == []
+    assert len(log['verified']) == 1
+
+
+def test_offset_grasp_off_keeps_the_plain_descent(monkeypatch) -> None:
+    log = _fake_offset_pick_world(monkeypatch)
+    perturbation = EpisodePerturbation.for_episode(PerturbConfig(prob=0.0), 3)
+
+    peg_in_hole.pick_peg(object(), verbose=False, perturbation=perturbation, pause_free=True)
+
+    height = peg_in_hole.grasp_height(peg(0.5, -0.1, 0.028), 0.028)
+    assert log['go'][-1] == pytest.approx((0.5, -0.1, height))
+    assert log['verified'] == []
+    assert perturbation.masked_operations == []
+
+
+def _fake_align_world(monkeypatch, offset: tuple) -> list:
+    """정렬 측정 · 이동을 흉내 — 바닥 끝은 언제나 tcp 목표 + `offset` 이다. 이동 목표를 기록한다."""
+    moves = []
+    monkeypatch.setattr(peg_in_hole, '_measure_held', lambda twin: {
+        'offset': offset, 'bottom': (0.0, 0.0), 'swing': 0.0001, 'tilt': 0.5, 'samples': 37,
+        'obj': None})
+    monkeypatch.setattr(peg_in_hole, '_go', lambda twin, x, y, z, **kw: moves.append((x, y, z)))
+    return moves
+
+
+def test_realign_after_the_detour_does_not_move_when_the_aim_already_fits(monkeypatch) -> None:
+    moves = _fake_align_world(monkeypatch, (0.0004, -0.0003))
+    entry = {'x': 0.5, 'y': 0.1, 'z': 0.028}
+    aim = (0.5 - 0.0004, 0.1 + 0.0003 + 0.0001)
+
+    x, y, error = peg_in_hole._align_bottom_over(object(), entry, 0.0005, travel_z=0.2,
+                                                 verbose=False, aim=aim)
+
+    assert moves == []
+    assert (x, y) == aim
+    assert error == pytest.approx(0.0001)
+
+
+def test_realign_after_the_detour_still_moves_when_the_aim_is_off(monkeypatch) -> None:
+    moves = _fake_align_world(monkeypatch, (0.0, 0.0))
+    entry = {'x': 0.5, 'y': 0.1, 'z': 0.028}
+
+    peg_in_hole._align_bottom_over(object(), entry, 0.0005, travel_z=0.2, verbose=False,
+                                   aim=(0.5, 0.1 + 0.001))
+
+    assert moves[0] == pytest.approx((0.5, 0.1, 0.2))
+
+
+def _fake_release_world(monkeypatch, peg_z: float) -> list:
+    log = []
+    monkeypatch.setattr(peg_in_hole, 'set_gripper', lambda twin, target: log.append(target))
+    monkeypatch.setattr(peg_in_hole, '_go',
+                        lambda twin, x, y, z, **kw: log.append(('go', z, kw.get('settle'))))
+    monkeypatch.setattr(peg_in_hole, '_read_scene', lambda twin, **kw: peg(0.5, 0.1, peg_z))
+    monkeypatch.setattr(peg_in_hole.time, 'sleep', lambda sec: log.append(('sleep', sec)))
+    return log
+
+
+def test_pause_free_release_opens_then_retreats_without_waiting(monkeypatch) -> None:
+    log = _fake_release_world(monkeypatch, 0.0285)
+    entry = {'x': 0.5, 'y': 0.1, 'z': 0.028}
+
+    result = peg_in_hole._release_then_check(object(), 'peg_tray', entry, 0.5, 0.1,
+                                             verbose=False)
+
+    assert log == ['open', ('go', peg_in_hole.APPROACH_Z, False)]
+    assert result['seated'] and result['error_m']['z'] == pytest.approx(0.0005)
+
+
+def test_pause_free_release_reports_an_unseated_peg_as_already_released(monkeypatch) -> None:
+    _fake_release_world(monkeypatch, 0.040)
+
+    with pytest.raises(peg_in_hole.PegInHoleError) as exc:
+        peg_in_hole._release_then_check(object(), 'peg_tray', {'x': 0.5, 'y': 0.1, 'z': 0.028},
+                                        0.5, 0.1, verbose=False)
+    assert exc.value.holding is False
+
+
+def test_a_peg_standing_on_the_table_beside_the_fixture_is_not_seated(monkeypatch) -> None:
+    """높이만 보면 통과하는 자리다 — 2026-12-20 에 수평 105 mm · 높이 −2.03 mm 를 성공으로 셌다."""
+    _fake_release_world(monkeypatch, 0.028 - 0.00203)
+
+    with pytest.raises(peg_in_hole.PegInHoleError, match='수평 105'):
+        peg_in_hole._release_then_check(object(), 'peg_hole',
+                                        {'x': 0.5 - 0.0322, 'y': 0.1 + 0.1004, 'z': 0.028},
+                                        0.5, 0.1, verbose=False)
+
+
+# ---------------------------------------------------------------- 빠른 들어올림
+
+
+class _StopAfterLift(Exception):
+    """들어올림 뒤 정렬에서 시험을 끝낸다."""
+
+
+def _lift_moves(monkeypatch, pause_free: bool) -> list:
+    """`place_peg` 의 들어올림 이동만 기록한다 — (z, velocity_scaling)."""
+    moves = []
+    monkeypatch.setattr(peg_in_hole, '_read_fixtures', lambda twin: FIXTURES)
+    monkeypatch.setattr(peg_in_hole, '_read_scene', lambda twin, **kw: peg(0.5, -0.1, 0.028))
+    monkeypatch.setattr(peg_in_hole, '_tcp', lambda twin: {'x': 0.5, 'y': -0.1, 'z': 0.082})
+    monkeypatch.setattr(peg_in_hole, '_go',
+                        lambda twin, x, y, z, **kw: moves.append((z, kw['velocity_scaling'])))
+
+    def stop(*args, **kwargs):
+        raise _StopAfterLift
+    monkeypatch.setattr(peg_in_hole, '_align_bottom_over', stop)
+    with pytest.raises(_StopAfterLift):
+        peg_in_hole.place_peg(object(), 'peg_hole', -0.054, verbose=False, pause_free=pause_free)
+    return moves
+
+
+def test_pause_free_lift_is_one_fast_move(monkeypatch) -> None:
+    """이음매가 있으면 그 높이에 준정지가 남아 정책이 거기서 멈춘다(2026-12-21)."""
+    moves = _lift_moves(monkeypatch, pause_free=True)
+
+    assert moves == [(peg_in_hole.TRAVEL_Z, peg_in_hole.PAUSE_FREE_LIFT_VELOCITY_SCALING)]
+    assert peg_in_hole.PAUSE_FREE_LIFT_VELOCITY_SCALING == pytest.approx(0.30)
+
+
+def test_the_default_lift_is_unchanged(monkeypatch) -> None:
+    """`robot-twin-peg` 는 그대로 한 번에 느리게 올린다."""
+    moves = _lift_moves(monkeypatch, pause_free=False)
+
+    assert moves == [(peg_in_hole.TRAVEL_Z, peg_in_hole.LIFT_VELOCITY_SCALING)]

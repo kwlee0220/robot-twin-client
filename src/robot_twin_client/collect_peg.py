@@ -27,11 +27,17 @@ panda_functionbay`)가 수집 계층과 rosbag 을 띄운다.
     robot-twin-collect-peg --repeat 20 --seed 100      # 재현 가능한 20회
     robot-twin-collect-peg --repeat 20 -v              # 단계별 진행 · 판정 · 요약까지 본다
     robot-twin-collect-peg --repeat 50 --seed 4000 --perturb-prob 0.5   # 바로잡기 시연
+    robot-twin-collect-peg --repeat 50 --seed 7000 --grasp-offset-prob 0.5   # 어긋난 쥐기
 
 **바로잡기 시연**(`--perturb-prob`) — 집기 · 놓기 하강에 일부러 빗나갔다(P) 바로잡는(C) 이동을
 끼우고, P 의 `operation_id` 를 metadata `perturbation.masked_operations` 에 남겨 export 가 가리게
 한다. Isaac 쌓기 수집(`collect --perturb-prob`)과 같은 `perturb.py` 를 쓰고, 펑션베이 고유의
 높이 하한은 `peg_in_hole.pick_detour_plan` · `place_detour_plan` 이 정한다.
+
+**어긋난 쥐기**(`--grasp-offset-prob`) — 집기의 마지막 하강을 peg 중심에서 2~7 mm 비키고 0~5 mm
+낮은 자리로 보내(그 이동을 가린다) 바로잡지 않고 쥐고 들어올린다. 정책이 어긋나게 쥔 장면에서도
+곧장 들어올리기를 배우게 한다(`perturb.py` 머리말). 같은 `masked_operations` 로 가리므로 export 는
+그대로다.
 
 출력 규칙은 `collect` 와 같다 — 기본은 에피소드 머리줄뿐이고, 시작 전에 멈추는 오류는 stderr 로
 늘 낸다.
@@ -79,7 +85,8 @@ def destination_of(placed: list) -> tuple:
 
 
 def collect_episode(twin: RobotTwinClient, *, scene: str = DEFAULT_SCENE, seed: int = 0,
-                    verbose: bool = True, perturb: Optional[PerturbConfig] = None) -> dict:
+                    verbose: bool = True, perturb: Optional[PerturbConfig] = None,
+                    pause_free: bool = True) -> dict:
     """에피소드 하나를 수집한다. `{'ok', 'seed', 'placed', 'episode', …}` 를 돌려준다.
 
     **배치는 에피소드 *밖*에서 한다** — 리셋은 팔을 `ready` 로 끌고 가고 peg 를 순간이동시킨다.
@@ -90,6 +97,9 @@ def collect_episode(twin: RobotTwinClient, *, scene: str = DEFAULT_SCENE, seed: 
 
     `perturb` 를 주면 섭동하지 않게 뽑힌 에피소드에도 metadata `perturbation` 을 남긴다 — 키가 없는
     옛 에피소드와 "확률로 깨끗하게 모은" 에피소드를 export 가 가를 수 있게.
+
+    `pause_free`(기본)는 다음 동작의 시각을 관측으로 알 수 없는 정지를 시연에서 없앤다 —
+    `peg_in_hole` 머리말 "정지 없는 시연". metadata 의 `pause_free` 로 남겨 옛 시연과 가른다.
     """
     perturbation = EpisodePerturbation.for_episode(perturb, seed) if perturb is not None else None
     placed = reset_scene(twin, scene, seed)
@@ -100,7 +110,7 @@ def collect_episode(twin: RobotTwinClient, *, scene: str = DEFAULT_SCENE, seed: 
     result, failure, holding = None, None, False
     try:
         result = move_peg(twin, destination, go_home=False, verbose=verbose,
-                          perturbation=perturbation)
+                          perturbation=perturbation, pause_free=pause_free)
     except PegInHoleError as exc:
         failure, holding = f'{type(exc).__name__}: {exc}', exc.holding
         print(f'    peg 옮기기 중단: {failure}')
@@ -111,7 +121,10 @@ def collect_episode(twin: RobotTwinClient, *, scene: str = DEFAULT_SCENE, seed: 
     # **성공 = 놓기 전에 앉았는지 확인했다**(`place_peg` 가 미착석이면 놓지 않고 예외를 낸다).
     ok = result is not None and bool(result.get('seated'))
     metadata = {'seed': seed, 'scene': scene, 'placed': placed, 'source': source,
-                'destination': destination, 'sequence_completed': result is not None}
+                'destination': destination, 'sequence_completed': result is not None,
+                'pause_free': pause_free,
+                # 들어올림 방식 — 2026-12-20 부터 정지 없는 시연은 첫 15 mm 를 빠르게 올린다.
+                'lift': 'fast' if pause_free else 'slow'}
     if result is not None:
         metadata['error_m'] = result['error_m']
     if failure:
@@ -135,7 +148,7 @@ def collect_episode(twin: RobotTwinClient, *, scene: str = DEFAULT_SCENE, seed: 
 def collect(twin: RobotTwinClient, *, times: int, task_label: str = DEFAULT_TASK_LABEL,
             scene: str = DEFAULT_SCENE, seed: Optional[int] = None,
             progress: Optional[TextIO] = None, verbose: bool = True,
-            perturb: Optional[PerturbConfig] = None) -> list:
+            perturb: Optional[PerturbConfig] = None, pause_free: bool = True) -> list:
     """세션을 열고 `times` 개의 에피소드를 모은 뒤 닫는다.
 
     **한 회가 실패해도 멈추지 않는다.** 실패 뒤에 손을 비우지 않는 이유는 머리말 ② — 다음
@@ -149,7 +162,7 @@ def collect(twin: RobotTwinClient, *, times: int, task_label: str = DEFAULT_TASK
                   flush=True)
             try:
                 result = collect_episode(twin, scene=scene, seed=episode_seed, verbose=verbose,
-                                         perturb=perturb)
+                                         perturb=perturb, pause_free=pause_free)
             except (KeyError, ValueError, TwinError, OperationFailed, TimeoutError) as exc:
                 result = {'ok': False, 'seed': episode_seed, 'episode': False,
                           'error': f'{type(exc).__name__}: {exc}'}
@@ -185,7 +198,7 @@ def _parse_args(argv: Optional[Sequence[str]]) -> argparse.Namespace:
     parser.add_argument('--repeat', type=int, default=1, metavar='N', help='수집할 에피소드 수')
     perturb = parser.add_argument_group(
         '바로잡기 시연', '집기 · 놓기 하강에 일부러 빗나갔다 바로잡는 이동을 끼운다 '
-        '(rdfp_ws docs/learning/바로잡기_시연_수집_설계.md). --perturb-prob 를 주면 켜진다')
+        '(rdfp_ws docs/learning/fb_바로잡기_시연_수집_설계.md). --perturb-prob 를 주면 켜진다')
     perturb.add_argument('--perturb-prob', type=float, default=None, metavar='P',
                          help='집기 · 놓기 단계마다 섭동할 확률 (0~1). 생략하면 끈다')
     perturb.add_argument('--perturb-min-mm', type=float, default=5.0,
@@ -194,6 +207,20 @@ def _parse_args(argv: Optional[Sequence[str]]) -> argparse.Namespace:
                          help='가로 변위 크기의 상한 (mm)')
     perturb.add_argument('--perturb-yaw-deg', type=float, default=6.0,
                          help='yaw 섭동의 최대 크기 (°)')
+    grasp = parser.add_argument_group(
+        '어긋난 쥐기', '집기의 마지막 하강을 peg 중심에서 비킨 자리로 보내(가린다) 바로잡지 않고 쥐고 '
+        '들어올린다. --grasp-offset-prob 를 주면 켜진다. --perturb-prob 와 함께 쓸 수 있다')
+    grasp.add_argument('--grasp-offset-prob', type=float, default=None, metavar='P',
+                       help='에피소드마다 어긋나게 쥘 확률 (0~1). 생략하면 끈다')
+    grasp.add_argument('--grasp-offset-min-mm', type=float, default=2.0,
+                       help='쥐는 자리 가로 변위 크기의 하한 (mm)')
+    grasp.add_argument('--grasp-offset-max-mm', type=float, default=7.0,
+                       help='쥐는 자리 가로 변위 크기의 상한 (mm)')
+    grasp.add_argument('--grasp-offset-low-mm', type=float, default=5.0,
+                       help='쥐는 높이보다 낮게 쥐는 양의 상한 (mm)')
+    parser.add_argument('--keep-pauses', action='store_true',
+                        help='정착 대기 · 쥔 뒤 대기를 남긴다 (2026-12-18 이전 시연과 같은 동작). '
+                             '기본은 정지 없는 시연')
     parser.add_argument('--summary-json', metavar='PATH',
                         help='회차별 결과를 JSON 으로 남긴다 (seed·배치·판정)')
     parser.add_argument('-v', '--verbose', action='store_true',
@@ -230,12 +257,17 @@ def _run(args: argparse.Namespace, progress: TextIO) -> int:
         _fatal('--repeat 은 1 이상이어야 한다')
         return 2
     perturb = None
-    if args.perturb_prob is not None:
+    if args.perturb_prob is not None or args.grasp_offset_prob is not None:
+        # 어긋난 쥐기만 켜면 바로잡기 확률은 0 이다 — 난수는 그래도 뽑아 seed 재현성이 같다.
         try:
-            perturb = PerturbConfig(prob=args.perturb_prob,
+            perturb = PerturbConfig(prob=args.perturb_prob or 0.0,
                                     min_offset_m=args.perturb_min_mm / 1000.0,
                                     max_offset_m=args.perturb_max_mm / 1000.0,
-                                    max_yaw_deg=args.perturb_yaw_deg)
+                                    max_yaw_deg=args.perturb_yaw_deg,
+                                    grasp_offset_prob=args.grasp_offset_prob or 0.0,
+                                    grasp_offset_min_m=args.grasp_offset_min_mm / 1000.0,
+                                    grasp_offset_max_m=args.grasp_offset_max_mm / 1000.0,
+                                    grasp_offset_max_low_m=args.grasp_offset_low_mm / 1000.0)
         except ValueError as exc:
             _fatal(f'섭동 설정이 잘못됐다: {exc}')
             return 2
@@ -249,7 +281,8 @@ def _run(args: argparse.Namespace, progress: TextIO) -> int:
     try:
         _close_stale_session(twin)
         results = collect(twin, times=args.repeat, task_label=args.task_label, scene=args.scene,
-                          seed=args.seed, progress=progress, verbose=True, perturb=perturb)
+                          seed=args.seed, progress=progress, verbose=True, perturb=perturb,
+                          pause_free=not args.keep_pauses)
     except TwinError as exc:
         _fatal(f'거절됨: {exc}')
         return 1
@@ -269,6 +302,9 @@ def _run(args: argparse.Namespace, progress: TextIO) -> int:
         incomplete = [p for p in records if not p['complete']]
         print(f'섭동 에피소드 {len(perturbed)} 건 (가릴 연산 '
               f'{sum(len(p["masked_operations"]) for p in perturbed)} 개), 기록 미완 {len(incomplete)} 건')
+        offset = [p for p in records if p.get('grasp')]
+        if perturb.grasp_offset_prob > 0:
+            print(f'어긋난 쥐기 {len(offset)} 건')
     if len(good) != len(results):
         print('실패한 회의 seed: ' + ', '.join(str(r['seed']) for r in results if not r['ok']))
     missing = [r for r in results if not r.get('episode')]

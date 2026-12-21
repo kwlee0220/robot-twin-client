@@ -51,13 +51,10 @@ from robot_twin_client.evaluate import (DEFAULT_ENABLE_RETRY_SEC, DEFAULT_POLL_S
                                         PolicyUnavailable, _open_gripper, disable_policy,
                                         enable_policy, eval_seeds, gripper_goal,
                                         load_excluded_seeds, policy_running, summarize)
-from robot_twin_client.peg_in_hole import SEAT_TOL, tilt_deg, where_is_peg
+from robot_twin_client.peg_in_hole import SEAT_LATERAL_TOL, SEAT_TOL, tilt_deg, where_is_peg
 from robot_twin_client.stack import reset_scene
 
 DEFAULT_TASK_LABEL = 'eval_peg_in_hole'
-#: 앉았다고 볼 수평 어긋남(m). 보어 반경 여유가 0.50 mm 라 앉은 peg 는 그 안에 있다 — 판정은
-#: 앉음을 가르는 것이지 정밀도를 재는 것이 아니므로 넉넉히 둔다(입구 위에 떠 있는 것은 높이가 거른다).
-SEATED_LATERAL_M = 0.002
 #: 앉았다고 볼 기울기 상한(°). 보어에 들어간 peg 는 1° 남짓을 넘지 못한다.
 SEATED_TILT_DEG = 5.0
 
@@ -72,7 +69,7 @@ def judge_peg(twin: RobotTwinClient, destination: str) -> dict:
     lateral = math.hypot(p['x'] - entry['x'], p['y'] - entry['y'])
     height = p['z'] - entry['z']
     tilt = tilt_deg(obj)
-    seated = (where == destination and lateral <= SEATED_LATERAL_M and abs(height) < SEAT_TOL
+    seated = (where == destination and lateral <= SEAT_LATERAL_TOL and abs(height) < SEAT_TOL
               and tilt <= SEATED_TILT_DEG)
     goal = gripper_goal(twin)
     check = {'where': where, 'seated': seated, 'lateral_m': lateral, 'height_m': height,

@@ -309,3 +309,46 @@ def test_when_no_direction_is_accepted_the_stage_is_left_clean() -> None:
                              accept=lambda dx, dy, z: False)
 
     assert plan is None and 'pick' in perturbation.note
+
+
+# ---------------------------------------------------------------- 어긋난 쥐기
+
+
+def test_grasp_offset_does_not_change_the_pick_and_place_draws() -> None:
+    """어긋난 쥐기를 켜도 같은 seed 의 바로잡기 섭동은 그대로다 — 난수를 뒤에 뽑는다."""
+    for seed in range(50):
+        off = EpisodePerturbation.for_episode(PerturbConfig(prob=0.5), seed)
+        on = EpisodePerturbation.for_episode(PerturbConfig(prob=0.5, grasp_offset_prob=1.0), seed)
+        assert off.draws['pick'] == on.draws['pick']
+        assert off.draws['place'] == on.draws['place']
+
+
+def test_grasp_offset_stays_within_its_ranges() -> None:
+    plans = [EpisodePerturbation.for_episode(PerturbConfig(prob=0.0, grasp_offset_prob=1.0),
+                                             seed).grasp_offset() for seed in range(300)]
+    assert all(p is not None for p in plans)
+    for plan in plans:
+        assert 0.002 - 1e-9 <= math.hypot(*plan.offset_m) <= 0.007 + 1e-9
+        assert 0.0 <= plan.low_m <= 0.005
+    # 방향은 고르게 퍼진다 — 네 사분면 모두 나온다.
+    assert {(p.offset_m[0] > 0, p.offset_m[1] > 0) for p in plans} == {
+        (True, True), (True, False), (False, True), (False, False)}
+
+
+def test_grasp_offset_is_recorded_only_when_enabled() -> None:
+    off = EpisodePerturbation.for_episode(PerturbConfig(prob=1.0), 3)
+    assert off.grasp_offset() is None
+    assert 'grasp' not in off.metadata()
+
+    on = EpisodePerturbation.for_episode(PerturbConfig(prob=0.0, grasp_offset_prob=1.0), 3)
+    plan = on.grasp_offset()
+    body = on.metadata()
+    assert body['grasp'] == plan.record()
+    assert body['grasp_offset_prob'] == 1.0
+
+
+@pytest.mark.parametrize('bad', [{'grasp_offset_prob': 1.5}, {'grasp_offset_min_m': 0.01},
+                                 {'grasp_offset_max_low_m': -0.001}])
+def test_bad_grasp_offset_config_is_rejected(bad: dict) -> None:
+    with pytest.raises(ValueError):
+        PerturbConfig(**bad)

@@ -83,7 +83,7 @@ def detour_failure(twin: RobotTwinClient, plan: StagePlan,
     아직 보내지 않았으므로 기록은 완결이다. P 의 ``operation_id`` 를 ``perturbation`` 에 넘겨 학습 레이블에서 가리게 한다. **식별자를
     못 얻으면 실패로 끝낸다** — 가릴 연산을 지목할 수 없는 에피소드는 섭동 동작이 그대로
     학습되므로 데이터로 쓸 수 없다. P 나 C 가 도달하지 못해도 기록을 미완으로 표시한다
-    (export 가 그 에피소드를 뺀다). 설계: rdfp_ws docs/learning/바로잡기_시연_수집_설계.md §3.3.
+    (export 가 그 에피소드를 뺀다). 설계: rdfp_ws docs/learning/fb_바로잡기_시연_수집_설계.md §3.3.
     """
     if plan.d_pose is not None:
         check = move_linear_verified(twin, to_arm_command(plan.d_pose), settle_sec=SETTLE_SEC)

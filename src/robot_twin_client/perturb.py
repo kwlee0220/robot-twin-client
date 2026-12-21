@@ -14,7 +14,15 @@
 - **C** 는 P 에서 바른 xy · yaw 로, ``Δz`` 만큼 더 내려간 점으로 간다. 레이블에 남는다 —
   정책이 "어긋나 보이면 이쪽으로 고쳐라"를 영상과 함께 배운다.
 
-설계: rdfp_ws ``docs/learning/바로잡기_시연_수집_설계.md``.
+설계: rdfp_ws ``docs/learning/fb_바로잡기_시연_수집_설계.md``.
+
+**어긋난 쥐기**(``grasp_offset_prob``, 2026-12-19) — 집기의 마지막 하강을 peg 중심에서 2~7 mm
+비키고 0~5 mm 낮은 자리로 보내(P, 가린다) **바로잡지 않고 그대로 쥐고 들어올린다**. 바로잡기
+시연이 "빗나가면 돌아와라"를 가르친다면 이것은 "어긋나게 쥐었어도 곧장 들어올려라"를 가르친다 —
+2026-12-19 평가에서 정책이 2~9 mm 어긋나게 쥔 뒤(peg 3~4° 기울어짐, 시연은 0.0 mm · 1° 이하)
+옆으로 밀며 조금씩 올리다 트레이 벽에 걸리거나 들어올리지 않았다. 같은 어긋남에서 곧장 들어올리면
+빠진다는 것은 스크립트로 확인했다(10/10). 난수는 집기 · 놓기를 다 뽑은 **뒤에** 뽑으므로 켜도
+기존 섭동은 같은 seed 에서 그대로다.
 
 **난수는 배치 seed 와 따로 둔다** (``seed + 1``). 같은 배치를 섭동 유무만 바꿔 다시 모을 수
 있게 하기 위해서다. 단계(집기 · 놓기)마다 **원시 균등 난수를 미리 다섯 개씩 뽑아 두고**,
@@ -57,6 +65,13 @@ class PerturbConfig:
     min_descent_m: float = 0.002
     #: 이웃 조건을 만족하는 방향을 찾는 최대 시도 수. 다 실패하면 그 단계는 섭동하지 않는다.
     max_tries: int = 10
+    #: 어긋난 쥐기를 할 확률. 0 이면 끈다(뽑기는 하므로 다른 단계의 난수는 그대로다).
+    grasp_offset_prob: float = 0.0
+    #: 어긋난 쥐기의 가로 변위 크기 범위(m). 2026-12-19 평가의 쥐는 순간 어긋남 2~9 mm 를 덮는다.
+    grasp_offset_min_m: float = 0.002
+    grasp_offset_max_m: float = 0.007
+    #: 쥐는 높이보다 낮게 쥐는 양의 상한(m). 평가는 시연보다 3~6 mm 낮게 쥐었다.
+    grasp_offset_max_low_m: float = 0.005
 
     def __post_init__(self) -> None:
         if not 0.0 <= self.prob <= 1.0:
@@ -69,6 +84,12 @@ class PerturbConfig:
                              'must be >= 0')
         if self.max_tries < 1:
             raise ValueError('max_tries must be >= 1')
+        if not 0.0 <= self.grasp_offset_prob <= 1.0:
+            raise ValueError('grasp_offset_prob must be within [0, 1]')
+        if not 0.0 <= self.grasp_offset_min_m <= self.grasp_offset_max_m:
+            raise ValueError('need 0 <= grasp_offset_min_m <= grasp_offset_max_m')
+        if self.grasp_offset_max_low_m < 0:
+            raise ValueError('grasp_offset_max_low_m must be >= 0')
 
 
 @dataclass(frozen=True)
@@ -89,6 +110,29 @@ class StageDraw:
     yaw: float                # [0, 1) → -max..+max yaw
     height: float             # [0, 1) → z_min..z_above
     directions: list          # max_tries 개의 [0, 1) → 방위각
+
+
+@dataclass
+class GraspOffsetDraw:
+    """어긋난 쥐기의 원시 난수."""
+
+    apply: bool
+    magnitude: float          # [0, 1) → min..max 변위
+    direction: float          # [0, 1) → 방위각
+    low: float                # [0, 1) → 0..max_low
+
+
+@dataclass(frozen=True)
+class GraspOffsetPlan:
+    """풀린 어긋난 쥐기 — 쥐는 자리를 peg 중심에서 옮기는 양(m)."""
+
+    offset_m: tuple
+    low_m: float
+
+    def record(self) -> dict:
+        """metadata 에 남길 분석용 값."""
+        return {'d_mm': [round(self.offset_m[0] * 1000, 2), round(self.offset_m[1] * 1000, 2)],
+                'low_mm': round(self.low_m * 1000, 2)}
 
 
 @dataclass(frozen=True)
@@ -141,7 +185,29 @@ class EpisodePerturbation:
             draws[stage] = StageDraw(apply=rng.random() < config.prob, magnitude=rng.random(),
                                      yaw=rng.random(), height=rng.random(),
                                      directions=[rng.random() for _ in range(config.max_tries)])
+        # 어긋난 쥐기는 **마지막에** 뽑는다 — 앞에 끼우면 집기 · 놓기 난수가 밀린다.
+        draws['grasp'] = GraspOffsetDraw(apply=rng.random() < config.grasp_offset_prob,
+                                         magnitude=rng.random(), direction=rng.random(),
+                                         low=rng.random())
         return cls(config=config, seed=seed, draws=draws)
+
+    def grasp_offset(self) -> Optional[GraspOffsetPlan]:
+        """어긋난 쥐기의 변위를 푼다. 하지 않게 뽑혔으면 None.
+
+        방향은 제한하지 않는다 — 7 mm 는 열린 패드 사이 여유(반폭 39 − peg 반지름 8 mm)보다
+        훨씬 작아 개폐축 방향이어도 손가락이 peg 위에 얹히지 않는다.
+        """
+        draw = self.draws.get('grasp')
+        if draw is None or not draw.apply:
+            return None
+        cfg = self.config
+        magnitude = cfg.grasp_offset_min_m + draw.magnitude * (cfg.grasp_offset_max_m
+                                                               - cfg.grasp_offset_min_m)
+        angle = 2.0 * math.pi * draw.direction
+        plan = GraspOffsetPlan(offset_m=(magnitude * math.cos(angle), magnitude * math.sin(angle)),
+                               low_m=draw.low * cfg.grasp_offset_max_low_m)
+        self.plans['grasp'] = plan
+        return plan
 
     def plan(self, stage: str, *, final: dict, z_above: float, floor_z: float,
              obstacles: Sequence[Obstacle] = (),
@@ -219,6 +285,11 @@ class EpisodePerturbation:
         for stage in ('pick', 'place'):
             plan = self.plans.get(stage)
             body[stage] = plan.record() if plan else None
+        # 켠 수집에만 남긴다 — 끈 수집의 metadata 는 이 기능 이전과 같다.
+        if self.config.grasp_offset_prob > 0:
+            plan = self.plans.get('grasp')
+            body['grasp'] = plan.record() if plan else None
+            body['grasp_offset_prob'] = self.config.grasp_offset_prob
         if self.note:
             body['note'] = self.note
         return body
