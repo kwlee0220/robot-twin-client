@@ -76,7 +76,7 @@ def collect_episode(twin: RobotTwinClient, source_name: str, base_name: str, *,
     **바로잡기 시연** — `perturb` 를 주면 하강 경로에 섭동(P) · 바로잡기(C)를 끼우고, 가릴 연산을
     metadata 의 `perturbation` 으로 남긴다. **섭동하지 않게 뽑힌 에피소드에도 남긴다** — 키가
     없는 옛 에피소드와 "확률로 깨끗하게 모은" 에피소드를 export 가 가를 수 있게.
-    설계: rdfp_ws docs/learning/fb_바로잡기_시연_수집_설계.md.
+    설계: rdfp_ws docs/learning/바로잡기_시연_수집_설계.md.
     """
     perturbation = EpisodePerturbation.for_episode(perturb, seed) if perturb is not None else None
     if perturbation is not None:
@@ -233,7 +233,7 @@ def _parse_args(argv: Optional[Sequence[str]]) -> argparse.Namespace:
     parser.add_argument('--home', default='ready')
     perturb = parser.add_argument_group(
         '바로잡기 시연', '하강 경로에 일부러 빗나갔다 바로잡는 두 이동을 끼운다 '
-        '(rdfp_ws docs/learning/fb_바로잡기_시연_수집_설계.md). --perturb-prob 를 주면 켜진다')
+        '(rdfp_ws docs/learning/바로잡기_시연_수집_설계.md). --perturb-prob 를 주면 켜진다')
     perturb.add_argument('--perturb-prob', type=float, default=None, metavar='P',
                          help='집기 · 놓기 단계마다 섭동할 확률 (0~1). 생략하면 끈다')
     perturb.add_argument('--perturb-min-mm', type=float, default=5.0,

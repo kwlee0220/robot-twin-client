@@ -265,7 +265,7 @@ def stack_failure(twin: RobotTwinClient, source_name: str, base_name: str, *,
           f"{grasp['position']['z']:.3f}) -> {base_name} 위,  이송 높이 {transit_z:.3f}")
 
     # **바로잡기 시연** — `perturbation` 이 있으면 하강 경로에 섭동(P) · 바로잡기(C)를 끼운다
-    # (rdfp_ws docs/learning/fb_바로잡기_시연_수집_설계.md). P 의 손끝 높이 하한은 블록 윗면 + 여유,
+    # (rdfp_ws docs/learning/바로잡기_시연_수집_설계.md). P 의 손끝 높이 하한은 블록 윗면 + 여유,
     # P 는 받침 물체 발자국 근처로 가지 않는다.
     detour = None
     if perturbation is not None:

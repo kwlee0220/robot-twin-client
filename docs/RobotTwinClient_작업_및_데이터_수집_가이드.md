@@ -446,7 +446,7 @@ uv run robot-twin-collect --repeat 20 --seed 100 --summary-json out.json
 
 - **기본값:** `source=block_a`, `base=cylinder_a`, `scene=two_objects`, `task_label=stack_block_on_cylinder`, `repeat=1`, `gap=0.004`, `clearance=0.15`, `home=ready`.
 - **시드 선택:** seed를 지정하면 회차마다 1씩 증가하고, 생략하면 매 회 무작위로 생성한다.
-- **바로잡기 시연(섭동):** `--perturb-prob P`(0~1)를 주면 집기 · 놓기 단계마다 확률 P 로, 접근 지점(`above`) 뒤에 바른 xy 그대로 섭동 높이까지 내려가는 하강 D, 그 높이에서 수평으로 일부러 빗나가는 이동 P(`--perturb-min-mm`~`--perturb-max-mm`, 기본 5~35 mm · yaw ±`--perturb-yaw-deg`, 기본 6°), 바른 자리로 돌아오는 이동 C 를 넣는다. 가리는 것은 P 뿐이다. P 의 `operation_id` 를 에피소드 `metadata.perturbation.masked_operations` 에 남기고, export 가 그 구간을 학습에서 가린다. 섭동하지 않은 회차에도 `perturbation` 키를 남기며, P · C 가 실패하면 그 회차는 실패로 닫는다. 생략하면 섭동하지 않는다(트윈은 P 의 id 를 결과에 싣는 버전이어야 한다). 설계: rdfp_ws `docs/learning/fb_바로잡기_시연_수집_설계.md`.
+- **바로잡기 시연(섭동):** `--perturb-prob P`(0~1)를 주면 집기 · 놓기 단계마다 확률 P 로, 접근 지점(`above`) 뒤에 바른 xy 그대로 섭동 높이까지 내려가는 하강 D, 그 높이에서 수평으로 일부러 빗나가는 이동 P(`--perturb-min-mm`~`--perturb-max-mm`, 기본 5~35 mm · yaw ±`--perturb-yaw-deg`, 기본 6°), 바른 자리로 돌아오는 이동 C 를 넣는다. 가리는 것은 P 뿐이다. P 의 `operation_id` 를 에피소드 `metadata.perturbation.masked_operations` 에 남기고, export 가 그 구간을 학습에서 가린다. 섭동하지 않은 회차에도 `perturbation` 키를 남기며, P · C 가 실패하면 그 회차는 실패로 닫는다. 생략하면 섭동하지 않는다(트윈은 P 의 id 를 결과에 싣는 버전이어야 한다). 설계: rdfp_ws `docs/learning/바로잡기_시연_수집_설계.md`.
 - **사전 세션 정리:** CLI는 `collect()` 호출 전에 `_close_stale_session()`으로 이전 실행에서 남은 `IN_EPISODE`(failure로 종료)와 `IN_SESSION`을 정리한다. `collect()`를 Python에서 직접 호출할 때는 이 정리가 실행되지 않으며, 다른 작업이 기록 중일 때 수집 CLI를 동시에 실행하면 안 된다.
 
 ### 7.5 결과 기록, 출력 모드, 예외 처리 및 종료 코드

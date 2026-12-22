@@ -198,7 +198,7 @@ def _parse_args(argv: Optional[Sequence[str]]) -> argparse.Namespace:
     parser.add_argument('--repeat', type=int, default=1, metavar='N', help='수집할 에피소드 수')
     perturb = parser.add_argument_group(
         '바로잡기 시연', '집기 · 놓기 하강에 일부러 빗나갔다 바로잡는 이동을 끼운다 '
-        '(rdfp_ws docs/learning/fb_바로잡기_시연_수집_설계.md). --perturb-prob 를 주면 켜진다')
+        '(rdfp_ws docs/learning/바로잡기_시연_수집_설계.md). --perturb-prob 를 주면 켜진다')
     perturb.add_argument('--perturb-prob', type=float, default=None, metavar='P',
                          help='집기 · 놓기 단계마다 섭동할 확률 (0~1). 생략하면 끈다')
     perturb.add_argument('--perturb-min-mm', type=float, default=5.0,
